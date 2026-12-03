@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-control-plane"
-version = "0.2.0"
+version = "0.3.0"
 description = "Enterprise Agent Control Plane (ACP) — governed management layer for AI agent fleets. Modular monolith MVP."
 readme = "README.md"
 requires-python = ">=3.11"

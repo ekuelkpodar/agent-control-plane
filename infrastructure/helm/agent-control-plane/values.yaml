@@ -1,0 +1,120 @@
+# Agent Control Plane. PostgreSQL, Vault and the identity provider are external
+# to this chart: point at them below.
+
+global:
+  # Prefix for every image, for mirrored or air-gapped registries,
+  # e.g. "registry.internal.example/acp". Empty uses the upstream names.
+  imageRegistry: ""
+
+image:
+  repository: ghcr.io/ekuelkpodar/agent-control-plane
+  tag: ""          # defaults to the chart appVersion
+  # Pin the signed digest in production: "sha256:...". Overrides the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Secret holding credentials and keys. Required keys:
+#   DATABASE_URL       owner role (migrations, worker)
+#   DATABASE_URL_APP   acp_app role (API); see infrastructure/postgres/roles.sql
+#   ACP_API_KEY        bootstrap key (only used while bootstrapKeyEnabled)
+#   ACP_DATA_ENCRYPTION_KEY_B64       unless Vault Transit wraps data keys
+#   ACP_LEDGER_SIGNING_KEY_B64        unless signer.backend is vault-transit
+#   ACP_DELEGATION_SIGNING_KEY_B64    unless signer.backend is vault-transit
+# Optional: ACP_LEDGER_VERIFY_KEYS_B64, ACP_OPA_TOKEN, REDIS_URL
+existingSecret: acp-secrets
+
+api:
+  replicas: 2
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: "1", memory: 1Gi}
+worker:
+  replicas: 1
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: "1", memory: 1Gi}
+
+# Sandbox runtime for the pods (gVisor, Kata), e.g. "gvisor". Recommended when
+# sandboxed or third-party tools run inside the worker or API.
+runtimeClassName: ""
+
+service:
+  type: ClusterIP
+  port: 8000
+
+# TLS on the API listener itself. Leave disabled only when a service mesh or
+# ingress terminates TLS in front of the pods.
+tls:
+  enabled: false
+  # kubernetes.io/tls Secret (tls.crt, tls.key); add ca.crt to verify clients.
+  secretName: ""
+  # Mutual TLS: refuse clients without a certificate signed by ca.crt.
+  requireClientCert: false
+
+signer:
+  backend: local            # local | vault-transit
+  algorithm: ed25519        # ed25519 | ecdsa-p256 (FIPS)
+  ledgerTransitKey: ""
+  delegationTransitKey: ""
+  dataEncryptionTransitKey: ""
+
+vault:
+  addr: ""                  # https://vault.internal:8200
+  namespace: ""
+  # Secret with the Vault token under key "token" (populated by your Vault
+  # agent or CSI driver). Mounted at /var/run/secrets/vault.
+  tokenSecret: acp-vault-token
+  # Secret with ca.crt and, for mTLS to Vault, tls.crt and tls.key.
+  tlsSecret: ""
+
+opa:
+  # Sidecar next to the API, loaded with the policies shipped in the image.
+  sidecar: true
+  image:
+    repository: openpolicyagent/opa
+    tag: 1.5.0-static
+  # With sidecar false: URL of your OPA, and a Secret with ca.crt/tls.crt/tls.key.
+  url: ""
+  tlsSecret: ""
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
+fips: false                 # use the FIPS image and set ACP_FIPS_MODE
+region: ""                  # ACP_REGION, for data residency
+bootstrapKeyEnabled: false
+
+checkpoints:
+  # Signed audit checkpoints. Back this with non-rewritable storage.
+  existingClaim: ""
+  size: 1Gi
+  storageClassName: ""
+
+migrations:
+  # Run "alembic upgrade head" as a pre-install/pre-upgrade hook.
+  enabled: true
+
+networkPolicy:
+  enabled: true
+  # Namespace of the ingress controller or mesh gateway allowed to reach the API.
+  ingressNamespace: ingress-nginx
+  # Where pods may connect on the listed ports, besides DNS. Narrow these.
+  egressCidrs: ["0.0.0.0/0"]
+  egressPorts: [443, 5432, 8200]
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Additional non-secret settings, as ACP_* environment variables.
+# See .env.example for the full list.
+config:
+  ACP_SECRET_BROKER: vault
+  ACP_APPROVALS_REQUIRED_BY_RISK: "critical:2"
+  ACP_REQUIRE_AGENT_VALIDATION: "true"
+  ACP_REQUIRE_MODEL_APPROVAL: "true"
+  LOG_LEVEL: INFO
+
+# Extra environment entries (full Kubernetes env syntax) for both workloads.
+extraEnv: []

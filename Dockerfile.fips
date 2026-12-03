@@ -1,0 +1,59 @@
+# FIPS variant. Read docs/deployment/fips.md first: this image does not make a
+# deployment FIPS-compliant by itself.
+#
+# What it does: builds on Red Hat UBI 9, whose OpenSSL carries a FIPS 140-3
+# validated provider, and compiles `cryptography` and the PostgreSQL driver
+# against that system OpenSSL instead of the copies bundled in their wheels.
+# When the host kernel runs in FIPS mode (fips=1), UBI's OpenSSL switches the
+# FIPS provider on, and the service (ACP_FIPS_MODE=true) refuses to start
+# unless it is on.
+#
+# Build:  docker build -f Dockerfile.fips -t agent-control-plane:<version>-fips .
+FROM registry.access.redhat.com/ubi9/python-312:latest AS builder
+
+USER 0
+ENV PIP_NO_CACHE_DIR=1
+RUN dnf install -y --setopt=tsflags=nodocs gcc openssl-devel libffi-devel libpq-devel \
+        cargo rust python3.12-devel \
+    && dnf clean all
+WORKDIR /build
+COPY requirements.lock pyproject.toml README.md ./
+COPY src/ ./src/
+# Same pinned, hash-verified versions as the standard image, except:
+#  * cryptography is built from source so it links the system (validated)
+#    OpenSSL rather than the copy bundled in its wheel;
+#  * psycopg-binary (bundles its own libpq and OpenSSL) is removed, so psycopg
+#    uses the system libpq;
+#  * PyNaCl (libsodium, only used to read pre-0.3 ciphertext) is removed.
+RUN pip install --prefix=/install --no-warn-script-location --require-hashes \
+        --no-binary cryptography -r requirements.lock \
+    && pip install --prefix=/install --no-warn-script-location --no-deps . \
+    && rm -rf /install/lib/python3.12/site-packages/psycopg_binary* \
+              /install/lib/python3.12/site-packages/nacl \
+              /install/lib/python3.12/site-packages/PyNaCl* \
+              /install/lib/python3.12/site-packages/pynacl*
+
+FROM registry.access.redhat.com/ubi9/python-312:latest AS runtime
+
+USER 0
+RUN dnf install -y --setopt=tsflags=nodocs libpq openssl \
+    && dnf clean all \
+    && useradd --uid 10001 --create-home acp
+COPY --from=builder /install /opt/app-root
+COPY src/ /app/src/
+COPY apps/ /app/apps/
+COPY alembic/ /app/alembic/
+COPY alembic.ini /app/alembic.ini
+COPY integrations/opa/policies/ /app/policies/
+COPY infrastructure/postgres/ /app/infrastructure/postgres/
+
+WORKDIR /app
+ENV PYTHONPATH=/app/src:/app/apps \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    ACP_HOST=0.0.0.0 ACP_PORT=8000 \
+    ACP_FIPS_MODE=true \
+    ACP_SIGNATURE_ALGORITHM=ecdsa-p256
+USER 10001
+EXPOSE 8000
+CMD ["python", "-m", "acp.api"]

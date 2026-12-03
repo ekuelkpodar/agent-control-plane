@@ -30,7 +30,7 @@ spec:
       containers:
         - name: worker
           # Pin to a released, signed image digest (see docs/deployment/production.md).
-          image: ghcr.io/ekuelkpodar/agent-control-plane:0.2.0
+          image: ghcr.io/ekuelkpodar/agent-control-plane:0.3.0
           imagePullPolicy: IfNotPresent
           command: ["python", "-m", "acp.worker"]
           envFrom:

@@ -32,12 +32,22 @@ import time
 from typing import Protocol
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.asymmetric.utils import (
+    decode_dss_signature,
+    encode_dss_signature,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_public_key,
+)
 
 from acp.core.utils import sha256_hex
 
@@ -60,7 +70,41 @@ def fips_enabled() -> bool:
         return False
 
 
+ED25519 = "Ed25519"
+ECDSA_P256 = "ECDSA-P256"  # with SHA-256; signatures are the 64-byte r || s form
+
+
+def load_public_key(raw: bytes):
+    """A verification key from its stored form: 32 bytes is Ed25519, a 33-byte
+    compressed point is P-256."""
+    if len(raw) == 32:
+        return Ed25519PublicKey.from_public_bytes(raw)
+    if len(raw) == 33 and raw[0] in (2, 3):
+        return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+    raise ValueError("unsupported public key encoding")
+
+
+def algorithm_of(raw: bytes) -> str:
+    return ED25519 if len(raw) == 32 else ECDSA_P256
+
+
+def verify_signature(key, message: bytes, signature: bytes) -> bool:
+    try:
+        if isinstance(key, Ed25519PublicKey):
+            key.verify(signature, message)
+        else:
+            if len(signature) != 64:
+                return False
+            der = encode_dss_signature(int.from_bytes(signature[:32], "big"),
+                                       int.from_bytes(signature[32:], "big"))
+            key.verify(der, message, ec.ECDSA(hashes.SHA256()))
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
 class Signer(Protocol):
+    algorithm: str
     key_id: str
     public_key: bytes
     public_key_b64: str
@@ -77,6 +121,7 @@ class Ed25519Signer:
     ``seed_b64`` None => ephemeral key (development only)."""
 
     custody = "process"
+    algorithm = ED25519
 
     def __init__(self, seed_b64: str | None, *, purpose: str):
         self.ephemeral = not seed_b64
@@ -93,6 +138,44 @@ class Ed25519Signer:
 
     def sign(self, message: bytes) -> str:
         return base64.b64encode(self._key.sign(message)).decode()
+
+    def verify_keys_b64(self) -> list[str]:
+        return [self.public_key_b64]
+
+
+_P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+
+
+class EcdsaP256Signer:
+    """ECDSA P-256 / SHA-256 signer whose private key lives in this process.
+    For deployments that need FIPS-approved signatures where the validated
+    module does not offer Ed25519. The 32-byte seed is used as the private
+    scalar, so the same secret format configures either algorithm."""
+
+    custody = "process"
+    algorithm = ECDSA_P256
+
+    def __init__(self, seed_b64: str | None, *, purpose: str):
+        self.ephemeral = not seed_b64
+        if seed_b64:
+            seed = base64.b64decode(seed_b64)
+            if len(seed) != 32:
+                raise ValueError(f"{purpose}: signing key must be 32 bytes")
+            scalar = int.from_bytes(seed, "big") % (_P256_ORDER - 1) + 1
+            self._key = ec.derive_private_key(scalar, ec.SECP256R1())
+        else:
+            log.warning(
+                "%s signing key not configured: generated an EPHEMERAL P-256 key. "
+                "Signatures will not verify after a restart or on another replica.", purpose)
+            self._key = ec.generate_private_key(ec.SECP256R1())
+        self.public_key = self._key.public_key().public_bytes(
+            Encoding.X962, PublicFormat.CompressedPoint)
+        self.public_key_b64 = base64.b64encode(self.public_key).decode()
+        self.key_id = key_id_for(self.public_key)
+
+    def sign(self, message: bytes) -> str:
+        r, s = decode_dss_signature(self._key.sign(message, ec.ECDSA(hashes.SHA256())))
+        return base64.b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).decode()
 
     def verify_keys_b64(self) -> list[str]:
         return [self.public_key_b64]
@@ -152,7 +235,7 @@ class VaultClient:
 
 
 class VaultTransitSigner:
-    """Signs with an Ed25519 key held in Vault Transit.
+    """Signs with an Ed25519 or ECDSA P-256 key held in Vault Transit.
 
     The key version in use is pinned when the service starts, so ``key_id``
     always names the key that produced a signature. After ``vault write -f
@@ -168,21 +251,37 @@ class VaultTransitSigner:
         self._mount = mount.strip("/")
         self._name = key_name
         data = vault.read(f"{self._mount}/keys/{key_name}")["data"]
-        if data.get("type") != "ed25519":
-            raise ValueError(f"Vault transit key {key_name!r} must be of type ed25519")
+        kind = data.get("type")
+        if kind not in ("ed25519", "ecdsa-p256"):
+            raise ValueError(
+                f"Vault transit key {key_name!r} must be of type ed25519 or ecdsa-p256")
+        self.algorithm = ED25519 if kind == "ed25519" else ECDSA_P256
         self._version = int(data["latest_version"])
-        self._all: dict[int, str] = {int(v): info["public_key"]
+        self._all: dict[int, str] = {int(v): self._stored_form(info["public_key"])
                                      for v, info in data["keys"].items()}
         self.public_key_b64 = self._all[self._version]
         self.public_key = base64.b64decode(self.public_key_b64)
         self.key_id = key_id_for(self.public_key)
 
+    def _stored_form(self, public_key: str) -> str:
+        if self.algorithm == ED25519:
+            return public_key  # Vault returns the raw key, base64
+        key = load_pem_public_key(public_key.encode())  # Vault returns PEM for ECDSA
+        return base64.b64encode(
+            key.public_bytes(Encoding.X962, PublicFormat.CompressedPoint)).decode()
+
     def sign(self, message: bytes) -> str:
-        out = self._vault.write(
-            f"{self._mount}/sign/{self._name}",
-            {"input": base64.b64encode(message).decode(), "key_version": self._version})
-        # "vault:v<version>:<base64 signature>"
-        return out["data"]["signature"].split(":", 2)[2]
+        body = {"input": base64.b64encode(message).decode(), "key_version": self._version}
+        if self.algorithm == ECDSA_P256:
+            # r || s rather than ASN.1, and say which digest Vault should apply.
+            body.update({"marshaling_algorithm": "jws", "hash_algorithm": "sha2-256"})
+        out = self._vault.write(f"{self._mount}/sign/{self._name}", body)
+        # "vault:v<version>:<signature>": base64, or unpadded base64url with jws marshaling
+        signature = out["data"]["signature"].split(":", 2)[2]
+        if self.algorithm == ECDSA_P256:
+            raw = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
+            return base64.b64encode(raw).decode()
+        return signature
 
     def verify_keys_b64(self) -> list[str]:
         return [self._all[v] for v in sorted(self._all)]
@@ -192,7 +291,7 @@ class KeyRing:
     """Public keys by key id: the active key plus retired keys, for verification."""
 
     def __init__(self, public_keys_b64: list[str]):
-        self._keys: dict[str, Ed25519PublicKey] = {}
+        self._keys: dict[str, object] = {}
         self._raw: dict[str, bytes] = {}
         for b64 in public_keys_b64:
             b64 = b64.strip()
@@ -200,7 +299,7 @@ class KeyRing:
                 continue
             raw = base64.b64decode(b64)
             kid = key_id_for(raw)
-            self._keys[kid] = Ed25519PublicKey.from_public_bytes(raw)
+            self._keys[kid] = load_public_key(raw)
             self._raw[kid] = raw
 
     def public_keys(self) -> dict[str, str]:
@@ -211,10 +310,10 @@ class KeyRing:
         if key is None:
             return False
         try:
-            key.verify(base64.b64decode(signature_b64), message)
-            return True
-        except (InvalidSignature, ValueError):
+            signature = base64.b64decode(signature_b64)
+        except ValueError:
             return False
+        return verify_signature(key, message, signature)
 
 
 # ---------------------------------------------------------------- encryption
@@ -360,6 +459,11 @@ def build_signer(settings, *, purpose: str, seed_b64: str | None, transit_key: s
                                   mount=settings.vault_transit_mount)
     if backend != "local":
         raise ValueError(f"unknown ACP_SIGNER_BACKEND: {settings.signer_backend!r}")
+    algorithm = (getattr(settings, "signature_algorithm", "") or "ed25519").lower()
+    if algorithm == "ecdsa-p256":
+        return EcdsaP256Signer(seed_b64, purpose=purpose)
+    if algorithm != "ed25519":
+        raise ValueError(f"unknown ACP_SIGNATURE_ALGORITHM: {settings.signature_algorithm!r}")
     return Ed25519Signer(seed_b64, purpose=purpose)
 
 

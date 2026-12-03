@@ -92,6 +92,8 @@ class Settings(BaseSettings):
     # local: private keys are read from the *_KEY_B64 settings below.
     # vault-transit: keys stay in Vault Transit; the service only asks for signatures.
     signer_backend: str = Field(default="local")
+    # ed25519 (default) or ecdsa-p256 (FIPS deployments whose module lacks Ed25519).
+    signature_algorithm: str = Field(default="ed25519")
     ledger_transit_key: str | None = Field(default=None)       # Vault transit key name
     delegation_transit_key: str | None = Field(default=None)
     # Wrap tenant data keys with a Vault Transit key instead of a local master key.
@@ -209,7 +211,7 @@ class Settings(BaseSettings):
     default_model_provider: str = Field(default="mock")
     default_model: str = Field(default="mock-llm-1")
 
-    version: str = Field(default="0.2.0")
+    version: str = Field(default="0.3.0")
 
     @property
     def is_production(self) -> bool:

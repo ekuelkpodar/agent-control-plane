@@ -162,3 +162,68 @@ def test_legacy_jwt_secret_is_reported(monkeypatch):
 
     monkeypatch.setenv("ACP_JWT_SECRET", "old-shared-secret")
     assert any("ACP_JWT_SECRET" in f for f in posture.findings(Settings()))
+
+
+# ---------------------------------------------------------------- ECDSA P-256
+
+def test_p256_signer_verifies_and_keys_are_told_apart_by_encoding():
+    from acp.core.crypto import ECDSA_P256, EcdsaP256Signer
+
+    seed = base64.b64encode(os.urandom(32)).decode()
+    a, b = EcdsaP256Signer(seed, purpose="t"), EcdsaP256Signer(seed, purpose="t")
+    assert a.algorithm == ECDSA_P256 and a.key_id == b.key_id and len(a.public_key) == 33
+    sig = a.sign(b"m")
+    assert len(base64.b64decode(sig)) == 64
+    # one ring can hold keys of both algorithms (a deployment that changed algorithm)
+    ed = Ed25519Signer(seed, purpose="t")
+    ring = KeyRing([*a.verify_keys_b64(), *ed.verify_keys_b64()])
+    assert ring.verify(a.key_id, b"m", sig) and ring.verify(b.key_id, b"m", b.sign(b"m"))
+    assert ring.verify(ed.key_id, b"m", ed.sign(b"m"))
+    assert not ring.verify(a.key_id, b"other", sig)
+    assert not ring.verify(a.key_id, b"m", ed.sign(b"m"))
+    assert not ring.verify(ed.key_id, b"m", sig)
+
+
+def test_ledger_and_delegation_tokens_with_p256(session):
+    import jwt as pyjwt
+
+    cfg = Settings(signature_algorithm="ecdsa-p256",
+                   ledger_signing_key_b64=base64.b64encode(os.urandom(32)).decode())
+    signer = build_signer(cfg, purpose="t", seed_b64=cfg.ledger_signing_key_b64, transit_key=None)
+    ledger = AuditLedger(signer)
+    assert ledger.algorithm == "ECDSA-P256"
+    for i in range(3):
+        ledger.append(session, tenant_id="t1", event_type="E", actor={}, action="a",
+                      inputs={"i": i})
+    session.commit()
+    assert ledger.verify(session, "t1")["ok"] is True
+
+    issuer = DelegationIssuer(signer)
+    out = issuer.issue(tenant_id="t1", subject="u", actor_agent_id="a", task_id=None,
+                       scope_tools=["x"], audience=DelegationIssuer.AUDIENCE)
+    assert pyjwt.get_unverified_header(out["token"])["alg"] == "ES256"
+    assert issuer.validate(out["token"], tenant_id="t1")["sub"] == "u"
+    # a standard JOSE library verifies the token from the published JWKS
+    jwk = issuer.jwks()["keys"][0]
+    assert jwk["kty"] == "EC" and jwk["crv"] == "P-256"
+    key = pyjwt.PyJWK.from_dict(jwk).key
+    assert pyjwt.decode(out["token"], key, algorithms=["ES256"],
+                        audience=DelegationIssuer.AUDIENCE)["tenant"] == "t1"
+    with pytest.raises(ValueError):
+        build_signer(Settings(signature_algorithm="rsa"), purpose="t", seed_b64=None,
+                     transit_key=None)
+
+
+def test_transit_p256_key(vault, session):
+    fake, client = vault
+    fake.create_signing_key("acp-p256", "ecdsa-p256")
+    signer = VaultTransitSigner(client, "acp-p256")
+    assert signer.algorithm == "ECDSA-P256" and len(signer.public_key) == 33
+    ledger = AuditLedger(signer)
+    ledger.append(session, tenant_id="t1", event_type="E", actor={}, action="a", inputs={})
+    session.commit()
+    fake.rotate("acp-p256")
+    rotated = AuditLedger(VaultTransitSigner(client, "acp-p256"))
+    rotated.append(session, tenant_id="t1", event_type="E", actor={}, action="a", inputs={})
+    session.commit()
+    assert rotated.verify(session, "t1")["ok"] is True

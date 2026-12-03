@@ -191,7 +191,3 @@ def main() -> None:
     # Loopback unless told otherwise; containers set ACP_HOST=0.0.0.0 explicitly.
     uvicorn.run("acp.api.app:app", host=os.environ.get("ACP_HOST", "127.0.0.1"),
                 port=int(os.environ.get("ACP_PORT", "8000")), **tls_options(cfg))
-
-
-if __name__ == "__main__":
-    main()

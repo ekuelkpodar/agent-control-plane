@@ -7,7 +7,10 @@ import json
 import os
 
 import httpx
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -27,17 +30,26 @@ class FakeVault:
         self.requests: list[tuple[str, str]] = []
         self.client = httpx.Client(transport=httpx.MockTransport(self._handle))
 
-    def create_signing_key(self, name: str) -> None:
-        self.sign_keys[name] = [Ed25519PrivateKey.generate()]
+    def create_signing_key(self, name: str, kind: str = "ed25519") -> None:
+        self.sign_keys[name] = [self._generate(kind)]
 
     def rotate(self, name: str) -> None:
-        self.sign_keys[name].append(Ed25519PrivateKey.generate())
+        kind = "ed25519" if isinstance(self.sign_keys[name][0], Ed25519PrivateKey) else "ecdsa-p256"
+        self.sign_keys[name].append(self._generate(kind))
+
+    @staticmethod
+    def _generate(kind: str):
+        return (Ed25519PrivateKey.generate() if kind == "ed25519"
+                else ec.generate_private_key(ec.SECP256R1()))
 
     def create_encryption_key(self, name: str) -> None:
         self.enc_keys[name] = os.urandom(32)
 
     @staticmethod
-    def _pub(key: Ed25519PrivateKey) -> str:
+    def _pub(key) -> str:
+        if not isinstance(key, Ed25519PrivateKey):  # Vault returns PEM for ECDSA keys
+            return key.public_key().public_bytes(
+                Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
         return base64.b64encode(
             key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode()
 
@@ -51,14 +63,24 @@ class FakeVault:
         if parts[0] == "transit" and parts[1] == "keys" and parts[2] in self.sign_keys:
             keys = self.sign_keys[parts[2]]
             return httpx.Response(200, json={"data": {
-                "type": "ed25519", "latest_version": len(keys),
+                "type": "ed25519" if isinstance(keys[0], Ed25519PrivateKey) else "ecdsa-p256",
+                "latest_version": len(keys),
                 "keys": {str(i + 1): {"public_key": self._pub(k)} for i, k in enumerate(keys)}}})
         if parts[0] == "transit" and parts[1] == "sign":
             keys = self.sign_keys[parts[2]]
             version = int(body.get("key_version") or len(keys))
-            sig = keys[version - 1].sign(base64.b64decode(body["input"]))
-            return httpx.Response(200, json={"data": {
-                "signature": f"vault:v{version}:{base64.b64encode(sig).decode()}"}})
+            key = keys[version - 1]
+            if isinstance(key, Ed25519PrivateKey):
+                encoded = base64.b64encode(key.sign(base64.b64decode(body["input"]))).decode()
+            else:
+                der = key.sign(base64.b64decode(body["input"]), ec.ECDSA(hashes.SHA256()))
+                if body.get("marshaling_algorithm") == "jws":
+                    r, s_ = decode_dss_signature(der)
+                    raw = r.to_bytes(32, "big") + s_.to_bytes(32, "big")
+                    encoded = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+                else:
+                    encoded = base64.b64encode(der).decode()
+            return httpx.Response(200, json={"data": {"signature": f"vault:v{version}:{encoded}"}})
         if parts[0] == "transit" and parts[1] == "encrypt":
             nonce = os.urandom(12)
             ct = AESGCM(self.enc_keys[parts[2]]).encrypt(

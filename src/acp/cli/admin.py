@@ -3,6 +3,7 @@
     acp-admin upgrade-from-0.1 --source <0.1 database URL> --archive-dir <dir>
     acp-admin verify-legacy-archive <file> [--verify-key-b64 <key>]
     acp-admin reseal
+    acp-admin fips-check
 
 ``upgrade-from-0.1`` moves a 0.1 installation into a database already at the
 current schema (``alembic upgrade head``), without discarding its history:
@@ -245,6 +246,59 @@ def reseal(settings=None) -> dict:
     return {"ok": True, "policy_bundles_sealed": count}
 
 
+def fips_check() -> dict:
+    """Report whether the cryptographic library runs a FIPS provider and
+    exercise the primitives the service uses."""
+    import os
+
+    from cryptography.hazmat.backends.openssl import backend
+
+    from acp.core import crypto
+
+    out: dict = {"openssl": backend.openssl_version_text(),
+                 "fips_provider_active": crypto.fips_enabled(), "primitives": {}}
+
+    def attempt(name: str, fn) -> None:
+        try:
+            fn()
+            out["primitives"][name] = "ok"
+        except Exception as exc:
+            out["primitives"][name] = f"unavailable ({type(exc).__name__})"
+
+    def p256():
+        signer = crypto.EcdsaP256Signer(None, purpose="fips-check")
+        assert crypto.KeyRing(signer.verify_keys_b64()).verify(
+            signer.key_id, b"m", signer.sign(b"m"))
+
+    def ed25519():
+        signer = crypto.Ed25519Signer(None, purpose="fips-check")
+        assert crypto.KeyRing(signer.verify_keys_b64()).verify(
+            signer.key_id, b"m", signer.sign(b"m"))
+
+    def aes_gcm():
+        cipher = crypto.EnvelopeCipher(base64.b64encode(os.urandom(32)).decode(),
+                                       allow_legacy=False)
+        wrapped = cipher.new_wrapped_key()
+        assert cipher.decrypt(wrapped, cipher.encrypt(wrapped, b"m")) == b"m"
+
+    attempt("ecdsa-p256-sha256", p256)
+    attempt("aes-256-gcm", aes_gcm)
+    attempt("sha-256", lambda: hashlib.sha256(b"m").hexdigest())
+    attempt("ed25519", ed25519)
+    try:
+        import nacl  # noqa: F401
+
+        out["libsodium_present"] = True
+    except ImportError:
+        out["libsodium_present"] = False
+    required = ("ecdsa-p256-sha256", "aes-256-gcm", "sha-256")
+    out["ok"] = (out["fips_provider_active"] and not out["libsodium_present"]
+                 and all(out["primitives"][p] == "ok" for p in required))
+    out["recommended_signature_algorithm"] = (
+        "ed25519 or ecdsa-p256" if out["primitives"]["ed25519"] == "ok" else "ecdsa-p256")
+    return out
+
+
 # ---------------------------------------------------------------------- cli
 
 def main(argv: list[str] | None = None) -> int:
@@ -268,7 +322,13 @@ def main(argv: list[str] | None = None) -> int:
     ver.add_argument("--verify-key-b64")
 
     sub.add_parser("reseal", help="seal unsealed policy bundles with the current key")
+    sub.add_parser("fips-check", help="check the FIPS provider and the primitives in use")
     args = parser.parse_args(argv)
+
+    if args.command == "fips-check":
+        result = fips_check()
+        print(json.dumps(result, indent=2))
+        return 0 if result["ok"] else 1
 
     if args.command == "verify-legacy-archive":
         data = Path(args.file).read_bytes()

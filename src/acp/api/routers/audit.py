@@ -49,7 +49,7 @@ def verification_keys(tenant: TenantContext = Depends(require("audit.read")),
                       container: AppContainer = Depends(get_container)):
     """Public keys (active + retired) for offline verification with acp-audit-verify."""
     ledger = container.audit_ledger
-    return {"active_key_id": ledger.key_id, "algorithm": "Ed25519",
+    return {"active_key_id": ledger.key_id, "algorithm": ledger.algorithm,
             "keys": ledger.keyring.public_keys()}
 
 

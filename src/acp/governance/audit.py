@@ -187,6 +187,10 @@ class AuditLedger:
     def key_id(self) -> str:
         return self._signer.key_id
 
+    @property
+    def algorithm(self) -> str:
+        return getattr(self._signer, "algorithm", "Ed25519")
+
     # ------------------------------------------------------------ append
 
     def _lock_head(self, session: Session, tenant_id: str) -> AuditChainHead:

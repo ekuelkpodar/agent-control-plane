@@ -1,0 +1,10 @@
+Agent Control Plane {{ .Chart.AppVersion }} installed as "{{ .Release.Name }}".
+
+1. First install only: apply the database roles as a PostgreSQL superuser
+   (infrastructure/postgres/roles.sql, also in the image under /app).
+2. Upgrading from a release before 0.3: run `acp-admin reseal` once, as the
+   owner role, so stored policy bundles are sealed.
+3. Check the pods started: production refuses to start with an insecure
+   configuration and logs each finding.
+
+API service: {{ include "acp.name" . }}-api:{{ .Values.service.port }} ({{ ternary "TLS on the listener" "plain HTTP: TLS must be terminated by your mesh or ingress" .Values.tls.enabled }})

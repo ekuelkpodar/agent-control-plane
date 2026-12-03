@@ -1,0 +1,69 @@
+{{- if and (not .Values.opa.sidecar) (not .Values.opa.url) }}
+{{- fail "set opa.url when opa.sidecar is false: production refuses to start without OPA" }}
+{{- end }}
+{{- if and .Values.tls.enabled (not .Values.tls.secretName) }}
+{{- fail "tls.enabled needs tls.secretName" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "acp.name" . }}-config
+  labels:
+    {{- include "acp.labels" . | nindent 4 }}
+data:
+  ACP_ENVIRONMENT: "production"
+  ACP_AUTO_MIGRATE: "false"
+  ACP_HOST: "0.0.0.0"
+  ACP_PORT: "8000"
+  ACP_BOOTSTRAP_KEY_ENABLED: {{ .Values.bootstrapKeyEnabled | quote }}
+  ACP_AUDIT_CHECKPOINT_DIR: "/var/lib/acp/checkpoints"
+  ACP_SIGNER_BACKEND: {{ .Values.signer.backend | quote }}
+  ACP_SIGNATURE_ALGORITHM: {{ .Values.signer.algorithm | quote }}
+  {{- with .Values.signer.ledgerTransitKey }}
+  ACP_LEDGER_TRANSIT_KEY: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.signer.delegationTransitKey }}
+  ACP_DELEGATION_TRANSIT_KEY: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.signer.dataEncryptionTransitKey }}
+  ACP_DATA_ENCRYPTION_TRANSIT_KEY: {{ . | quote }}
+  {{- end }}
+  {{- if .Values.opa.sidecar }}
+  OPA_URL: "http://127.0.0.1:8181"
+  {{- else }}
+  OPA_URL: {{ .Values.opa.url | quote }}
+  {{- end }}
+  {{- if .Values.opa.tlsSecret }}
+  ACP_OPA_CA_FILE: "/etc/acp/opa-tls/ca.crt"
+  ACP_OPA_CLIENT_CERT_FILE: "/etc/acp/opa-tls/tls.crt"
+  ACP_OPA_CLIENT_KEY_FILE: "/etc/acp/opa-tls/tls.key"
+  {{- end }}
+  {{- with .Values.vault.addr }}
+  VAULT_ADDR: {{ . | quote }}
+  ACP_VAULT_TOKEN_FILE: "/var/run/secrets/vault/token"
+  {{- end }}
+  {{- with .Values.vault.namespace }}
+  ACP_VAULT_NAMESPACE: {{ . | quote }}
+  {{- end }}
+  {{- if .Values.vault.tlsSecret }}
+  ACP_VAULT_CA_FILE: "/etc/acp/vault-tls/ca.crt"
+  {{- end }}
+  {{- if .Values.tls.enabled }}
+  ACP_TLS_CERT_FILE: "/etc/acp/tls/tls.crt"
+  ACP_TLS_KEY_FILE: "/etc/acp/tls/tls.key"
+  {{- if .Values.tls.requireClientCert }}
+  ACP_TLS_CLIENT_CA_FILE: "/etc/acp/tls/ca.crt"
+  ACP_TLS_REQUIRE_CLIENT_CERT: "true"
+  {{- end }}
+  {{- else }}
+  ACP_TLS_TERMINATED_UPSTREAM: "true"
+  {{- end }}
+  {{- if .Values.fips }}
+  ACP_FIPS_MODE: "true"
+  {{- end }}
+  {{- with .Values.region }}
+  ACP_REGION: {{ . | quote }}
+  {{- end }}
+  {{- range $key, $value := .Values.config }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
