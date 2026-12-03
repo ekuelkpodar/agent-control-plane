@@ -159,7 +159,12 @@ jobs:
             --labels=app=postgres \
             --env=POSTGRES_USER=acp_owner --env=POSTGRES_PASSWORD=owner-pw --env=POSTGRES_DB=acp
           kubectl -n acp expose pod postgres --port=5432
-          kubectl -n acp wait --for=condition=Ready pod/postgres --timeout=120s
+          # A dev-mode Vault, so the secret broker has a real server to ask.
+          kubectl -n acp run vault --image=hashicorp/vault:1.17 --port=8200 --labels=app=vault \
+            --env=VAULT_DEV_ROOT_TOKEN_ID=ci-root-token --env=VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200
+          kubectl -n acp expose pod vault --port=8200
+          kubectl -n acp create secret generic acp-vault-token --from-literal=token=ci-root-token
+          kubectl -n acp wait --for=condition=Ready pod/postgres pod/vault --timeout=180s
           key() { head -c 32 /dev/urandom | base64; }
           kubectl -n acp create secret generic acp-secrets \
             --from-literal=DATABASE_URL=postgresql+psycopg://acp_owner:owner-pw@postgres:5432/acp \
@@ -171,7 +176,7 @@ jobs:
       - name: Install the chart
         run: |
           helm install acp infrastructure/helm/agent-control-plane -n acp \
-            --set bootstrapKeyEnabled=true --set vault.addr=http://vault.invalid:8200 \
+            --set bootstrapKeyEnabled=true --set vault.addr=http://vault:8200 \
             --timeout 5m
           # First install: the database roles, once the migration hook has run.
           until kubectl -n acp exec postgres -- pg_isready -U acp_owner -d acp; do sleep 2; done

@@ -291,6 +291,10 @@ Version 0.2 replaced header-asserted identity with verified credentials and
 hardened the audit, approval and deployment paths. Start with:
 
 - [SECURITY.md](SECURITY.md) — what is enforced, where it is tested, and what is not provided.
+- Version 0.3 adds key custody in Vault, trusted timestamps, SAML and SCIM,
+  mutual TLS, a model inventory, data residency, tool sandboxing, a Helm chart,
+  a FIPS image and an air-gapped install path. `SECURITY.md` states the limits.
+- [docs/deployment/air-gapped.md](docs/deployment/air-gapped.md), [docs/deployment/fips.md](docs/deployment/fips.md), [docs/security/assessment-readiness.md](docs/security/assessment-readiness.md)
 - [docs/deployment/production.md](docs/deployment/production.md) — keys, database roles, OIDC, OPA, checkpoints, verification.
 - [docs/compliance/control-mapping.md](docs/compliance/control-mapping.md) — control mapping and operator responsibilities.
 - [docs/research/regulated-enterprise-readiness.md](docs/research/regulated-enterprise-readiness.md) — the audit that drove the changes, with per-finding status.

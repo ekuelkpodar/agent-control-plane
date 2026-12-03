@@ -308,6 +308,31 @@ and the delegation scope.
 | `PUT /audit/legal-hold?engaged=&reason=` | `audit.legal_hold` | Suspend erasure and retention for the tenant. |
 | `GET /admin/posture` | `platform.posture` | Outstanding insecure-configuration findings. |
 
+## 8b. Added in 0.3
+
+| Endpoint | Permission | Purpose |
+|---|---|---|
+| `POST /models`, `GET /models` | `models.register` / `models.read` | Model inventory. |
+| `POST /models/{id}/approve` `{validation}`, `POST /models/{id}/retire` | `models.approve` | Independent approval (not by the registrant); retirement. |
+| `GET /agents/{id}/drift?window_hours=&baseline_days=` | `agents.read` | Recent behaviour against the agent's baseline. |
+| `GET /tenant/region`, `PUT /tenant/region` `{region}` | `ops.read` / platform_admin | Data-residency pin. A pinned tenant gets `421` from other regions. |
+| `PUT /policies` `{..., "mode": "shadow"}` | `policies.manage` | Store a candidate bundle that is evaluated, not enforced. |
+| `GET /policies/shadow/report`, `POST /policies/shadow/promote`, `DELETE /policies/shadow` | `policies.read` / `policies.manage` | Divergence report; promote or discard. |
+| `POST /approvals/delegations` `{delegate, expires_in_hours, max_risk_level, reason}` | `approvals.delegate` | Lend approval authority. `GET` lists, `DELETE /approvals/delegations/{id}` revokes. |
+| `GET /approvals?escalated=true` | `approvals.read` | Approvals past the escalation threshold. |
+
+Outside `/api/v1`:
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `POST /sso/saml/acs` (form field `SAMLResponse`) | the signed assertion | Returns `{api_key, expires_at, principal, tenant_id, role}`. |
+| `GET /sso/saml/metadata` | none | Service-provider metadata. |
+| `/scim/v2/Users`, `/scim/v2/Groups`, `/scim/v2/ServiceProviderConfig` | API key with role `identity_provisioner` | SCIM 2.0 provisioning. |
+
+Command line: `acp-audit-verify` (offline ledger verification, with
+`--tsa-certs`), `acp-admin upgrade-from-0.1 | verify-legacy-archive | reseal |
+fips-check`, `scripts/smoke_test.py`.
+
 ## 9. Events (selective event sourcing)
 
 Only audit/workflow history is event-sourced. Event types include:

@@ -4,20 +4,22 @@ Phases run from research → MVP → enterprise. Each phase lists features,
 engineering complexity, dependencies, risks, and the expected outcome.
 See `docs/research/` for the evidence behind these sequencing choices.
 
-## Status note (v0.2.0)
+## Status note (v0.3.0)
 
 The regulated-environment audit (`docs/research/regulated-enterprise-readiness.md`)
-resequenced this roadmap: identity, tenant isolation, approval integrity and
-audit evidence moved ahead of new features and shipped in v0.2.0. Some items
-below described as part of the MVP were not actually present in v0.1; section 9
-of the audit is the accurate record. Next, in order:
+resequenced this roadmap. v0.2.0 shipped identity, tenant isolation, approval
+integrity and audit evidence; v0.3.0 shipped key custody, trusted time, policy
+trials, SSO and provisioning, transport security, model governance, tool
+isolation and the deployment tooling. Sections 9 and 10 of the audit are the
+accurate record of what exists. What remains, in order:
 
-1. KMS/HSM signer adapter and RFC 3161 time-stamping for checkpoints.
-2. Signed policy bundles with shadow evaluation; approval escalation and delegation.
-3. Dynamic secrets, per-tool egress allowlists, sandboxed tool runtime.
-4. Model inventory, evaluation gates, drift monitoring.
-5. SAML/SCIM, Helm chart, air-gapped install, fault-injection tests.
-6. Independent penetration test, then SOC 2 / ISO 27001 for any hosted offering.
+1. Independent penetration test, with the in-house SAML and RFC 3161 parsers
+   first in scope; then SOC 2 / ISO 27001 for any hosted offering.
+2. Auditor review of the control mapping.
+3. A run on a FIPS-mode host and a full disconnected install.
+4. SP-initiated SAML, encrypted assertions, workload identity (SPIFFE).
+5. Output-quality evaluation gates and MCP integration.
+6. Fault-injection, load and restore tests.
 
 ## Phase 0 — Research ✅ (done, 2026-09-14)
 
