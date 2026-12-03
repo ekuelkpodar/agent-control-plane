@@ -117,7 +117,113 @@ Terminate TLS at the ingress (or mesh), restrict the egress rule in
 `network-policy.yaml` to your gateway, and replace the bundled Postgres with a
 managed, replicated instance with point-in-time recovery.
 
-## 9. Emergency procedures
+### Helm
+
+```bash
+helm install acp infrastructure/helm/agent-control-plane -n acp --create-namespace -f values.yaml
+```
+
+The chart runs the migration as a pre-install/pre-upgrade hook, loads the OPA
+sidecar with the policies shipped in the image, and exposes TLS and mutual TLS
+on the listener (`tls.*`), Vault Transit key custody (`signer.*`), a sandboxed
+`runtimeClassName`, the FIPS image (`fips`), the deployment region (`region`)
+and a mirrored registry (`global.imageRegistry`). After the first install apply
+`infrastructure/postgres/roles.sql` and restart the deployments; then run
+`scripts/smoke_test.py <url> <platform-admin key>`.
+
+For networks without internet access see [air-gapped.md](air-gapped.md); for
+FIPS see [fips.md](fips.md).
+
+## 9. Key custody in Vault
+
+With `ACP_SIGNER_BACKEND=vault-transit` the service holds no private signing
+key. Create the keys once (`ed25519` or `ecdsa-p256`):
+
+```bash
+vault write transit/keys/acp-ledger type=ed25519
+vault write transit/keys/acp-delegation type=ed25519
+vault write transit/keys/acp-data type=aes256-gcm96
+```
+
+and set `ACP_LEDGER_TRANSIT_KEY`, `ACP_DELEGATION_TRANSIT_KEY` and
+`ACP_DATA_ENCRYPTION_TRANSIT_KEY`. The service's Vault policy needs `read` on
+`transit/keys/<name>` and `update` on `transit/sign/<name>`,
+`transit/encrypt/acp-data` and `transit/decrypt/acp-data`; nothing else.
+Rotate with `vault write -f transit/keys/<name>/rotate` and restart: new
+signatures name the new key version, older versions keep verifying.
+Each signature is a call to Vault, so ledger throughput follows Vault's.
+
+## 10. Transport security
+
+| Hop | Setting |
+|---|---|
+| Clients to API | `ACP_TLS_CERT_FILE`, `ACP_TLS_KEY_FILE`; add `ACP_TLS_CLIENT_CA_FILE` and `ACP_TLS_REQUIRE_CLIENT_CERT=true` for mutual TLS. Or `ACP_TLS_TERMINATED_UPSTREAM=true` behind a mesh. Production requires one of the two. |
+| API to OPA | `ACP_OPA_CA_FILE`, `ACP_OPA_CLIENT_CERT_FILE`, `ACP_OPA_CLIENT_KEY_FILE` (the default sidecar listens on loopback inside the pod) |
+| API and worker to Vault | `ACP_VAULT_CA_FILE`, `ACP_VAULT_CLIENT_CERT_FILE`, `ACP_VAULT_CLIENT_KEY_FILE` |
+| API and worker to PostgreSQL | in the URL: `?sslmode=verify-full&sslrootcert=...&sslcert=...&sslkey=...` |
+
+## 11. Single sign-on and provisioning
+
+OIDC is configured in section 3. For SAML set `ACP_SAML_IDP_ENTITY_ID`,
+`ACP_SAML_IDP_CERT_FILE` (the IdP signing certificate, pinned),
+`ACP_SAML_SP_ENTITY_ID` and `ACP_SAML_ACS_URL`; SP metadata is served at
+`/sso/saml/metadata`. A verified assertion posted to `/sso/saml/acs` returns a
+credential valid for `ACP_SAML_SESSION_MINUTES`. Tenant and roles come from the
+`tenant` and `roles` attributes (names configurable; map IdP groups with
+`ACP_SAML_ROLE_MAP`). Only IdP-initiated sign-on with signed, unencrypted
+assertions is accepted. Read the SAML note in `SECURITY.md` before enabling it.
+
+For SCIM, mint a key with role `identity_provisioner` and give it to the IdP as
+the bearer token for `https://<host>/scim/v2`. With `ACP_SCIM_ENFORCED=true`,
+SSO users must be provisioned and active, and deactivating a user in the IdP
+revokes their sessions here immediately. `ACP_SCIM_GROUP_ROLE_MAP` grants roles
+from group membership.
+
+## 12. Trusted time, policy trials, approvals
+
+- `ACP_TSA_URL` and `ACP_TSA_CERT_FILE`: each published checkpoint carries an
+  RFC 3161 timestamp from that authority. Verify offline with
+  `acp-audit-verify ... --tsa-certs tsa.pem --require-timestamps`.
+- Policy trial: `PUT /api/v1/policies {"mode": "shadow", ...}` stores a
+  candidate that is evaluated but not enforced. Review
+  `GET /api/v1/policies/shadow/report`, then `POST /api/v1/policies/shadow/promote`.
+  `ACP_OPA_SHADOW_URL` does the same for a candidate Rego bundle in a second OPA.
+- `ACP_APPROVAL_ESCALATE_AFTER_SECONDS` and
+  `ACP_APPROVAL_ESCALATION_WEBHOOK_URL`: unanswered approvals are flagged and
+  announced. Approvers lend their authority with `POST /api/v1/approvals/delegations`.
+
+## 13. Models, residency and tools
+
+- Register each model (`POST /api/v1/models`) and have someone else approve it
+  (`POST /api/v1/models/{id}/approve`). Production refuses to activate or run
+  an agent on a model that is not approved.
+- `ACP_REGION` names the region this deployment runs in. Pin a tenant with
+  `PUT /api/v1/tenant/region` (platform_admin): other regions then refuse it,
+  and its models and HTTP tools must declare the same region.
+- `GET /api/v1/agents/{id}/drift` compares recent behaviour with the agent's
+  baseline; the worker records `DriftDetected` in the ledger.
+- HTTP tools may only reach hosts in `ACP_TOOL_EGRESS_ALLOWED_HOSTS`. Code tools
+  run in a subprocess sandbox and must come from
+  `ACP_TOOL_SANDBOX_ALLOWED_MODULES`. For credentials that should exist for one
+  call only, give the tool `auth: {"vault": {"dynamic": "database/creds/<role>"}}`
+  and allow the path prefix in `ACP_VAULT_DYNAMIC_PATHS`.
+
+## 14. Upgrading
+
+- **From 0.2**: `alembic upgrade head` (the Helm hook does this), then
+  `acp-admin reseal` once as the owner role: policy bundles stored by 0.2 carry
+  no seal and are refused until an operator vouches for them. Evidence written
+  by 0.2 stays readable (except in FIPS mode).
+- **From 0.1**: migrate an empty database, then
+  `acp-admin upgrade-from-0.1 --source <0.1 URL> --archive-dir <dir>`. It
+  verifies and archives the 0.1 ledger, copies the data, seals it, and anchors
+  the old chain head in the new ledger. 0.1 clients that still send
+  `decided_by` on approvals keep working: the field is ignored and the decision
+  is attributed to the authenticated caller. `ACP_JWT_SECRET` has no successor
+  by design (a shared HMAC secret cannot give verifiable tokens); delegation
+  tokens live 15 minutes, so nothing needs converting.
+
+## 15. Emergency procedures
 
 - Stop an agent, a tenant, or everything:
   `POST /api/v1/killswitch {"scope": "agent|tenant|global", "engaged": true, "agent_id": ..., "reason": ...}`.

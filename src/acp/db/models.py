@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from acp.core.utils import utcnow
@@ -37,6 +37,9 @@ class Tenant(Base):
     suspended_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # Legal hold: blocks erasure and retention purges of audit payloads.
     legal_hold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Data residency: the region this tenant's data must stay in ("" = unpinned).
+    # A deployment serving another region refuses the tenant's requests.
+    region: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     created_at: Mapped[datetime] = _ts()
 
 
@@ -186,6 +189,28 @@ class Approval(Base):
     decisions: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     # Single-use for direct tool invocations.
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Set by the worker when the request waited past the escalation threshold.
+    escalated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    escalation_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class ApprovalDelegation(Base):
+    """An approver hands their approval authority to another principal for a
+    bounded period (cover for absence). Decisions made under it are recorded
+    as the delegate acting on behalf of the delegator."""
+
+    __tablename__ = "approval_delegations"
+    id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    delegator: Mapped[str] = mapped_column(String(256), nullable=False, index=True)
+    delegator_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    delegate: Mapped[str] = mapped_column(String(256), nullable=False, index=True)
+    max_risk_level: Mapped[str] = mapped_column(String(16), nullable=False, default="critical")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    starts_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = _ts()
 
 
 class AuditEntry(Base):
@@ -238,6 +263,10 @@ class AuditCheckpoint(Base):
     signature: Mapped[str] = mapped_column(String(128), nullable=False)
     key_id: Mapped[str] = mapped_column(String(32), nullable=False)
     sinks: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # RFC 3161 time-stamp token (base64 DER TimeStampResp) over the checkpoint,
+    # from an external time-stamping authority; None when no TSA is configured.
+    tsa_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tsa_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = _ts()
 
 
@@ -338,6 +367,10 @@ class PolicyBundle(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     content: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     bundle_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # "<key id>:<signature>" over the bundle; verified whenever it is loaded.
+    integrity_sig: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    # active: enforced. shadow: evaluated alongside, never enforced.
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="active", index=True)
     created_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     created_at: Mapped[datetime] = _ts()
 
@@ -401,3 +434,76 @@ class LearningProposal(Base):
     policy_decision: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="proposed")
     created_at: Mapped[datetime] = _ts()
+
+
+class AuthFailure(Base):
+    """Failed authentications per client address and minute, shared by every
+    replica (the throttle counter). Not tenant data."""
+
+    __tablename__ = "auth_failures"
+    client: Mapped[str] = mapped_column(String(128), primary_key=True)
+    window: Mapped[int] = mapped_column(Integer, primary_key=True)  # unix minute
+    count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class ModelRecord(Base):
+    """Model inventory: every model an agent may call, with an owner, a risk
+    tier and an approval state (SR 11-7 style inventory)."""
+
+    __tablename__ = "model_inventory"
+    id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    version: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    owner: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    purpose: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    risk_tier: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
+    region: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # pending -> approved -> retired; only approved models may be invoked when
+    # model approval is required.
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    validation: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    approved_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = _ts()
+    __table_args__ = (UniqueConstraint("tenant_id", "provider", "name", "version",
+                                       name="uq_model_inventory"),)
+
+
+class ScimUser(Base):
+    """A user provisioned by the identity provider over SCIM 2.0. When SCIM is
+    enforced, SSO users must exist here and be active."""
+
+    __tablename__ = "scim_users"
+    id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    user_name: Mapped[str] = mapped_column(String(256), nullable=False, index=True)
+    external_id: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    display_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    emails: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+    __table_args__ = (UniqueConstraint("tenant_id", "user_name", name="uq_scim_user"),)
+
+
+class ScimGroup(Base):
+    __tablename__ = "scim_groups"
+    id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    display_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    members: Mapped[list] = mapped_column(JSON, nullable=False, default=list)  # ScimUser ids
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+    __table_args__ = (UniqueConstraint("tenant_id", "display_name", name="uq_scim_group"),)
+
+
+class SamlAssertionSeen(Base):
+    """Replay cache: a SAML assertion id is accepted once."""
+
+    __tablename__ = "saml_assertions_seen"
+    assertion_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

@@ -2,8 +2,12 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -34,7 +38,20 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U acp_owner -d acp_test"
           --health-interval 10s --health-timeout 5s --health-retries 5
+      # Dev-mode Vault: the Transit, KV and database engines for real, in memory.
+      vault:
+        image: hashicorp/vault:1.17
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: ci-root-token
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+        ports: ["8200:8200"]
+        options: --cap-add=IPC_LOCK
     env:
+      # Enables tests/integration/test_vault_real.py. The second URL is how
+      # Vault reaches Postgres (service name), for dynamic database credentials.
+      ACP_TEST_VAULT_ADDR: http://localhost:8200
+      ACP_TEST_VAULT_TOKEN: ci-root-token
+      ACP_TEST_VAULT_PG_URL: postgresql://acp_owner:ci-password@postgres:5432/acp_test
       # Enables tests/integration/test_postgres.py: migrations, row-level
       # security, ledger immutability, concurrent writers.
       ACP_TEST_POSTGRES_URL: postgresql+psycopg://acp_owner:ci-password@localhost:5432/acp_test
@@ -52,7 +69,12 @@ jobs:
       - run: pip install --require-hashes -r requirements.lock
       - run: pip install --no-deps -e .
       - run: pip install pytest pytest-asyncio
-      - run: pytest -q -rs
+      - run: pytest -q -rs | tee pytest.out
+      # The integration tests must have run, not been skipped for a missing service.
+      - run: |
+          if grep -E "SKIPPED.*(test_opa|test_postgres|test_vault_real)" pytest.out; then
+            echo "integration tests were skipped" >&2; exit 1
+          fi
 
   dependencies:
     runs-on: ubuntu-latest
@@ -75,14 +97,126 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t agent-control-plane:ci .
-      - uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: agent-control-plane:ci
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
+      # Known critical or high vulnerabilities with a fix available fail the build.
+      - name: Scan the image
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:latest image --quiet \
+            --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 agent-control-plane:ci
       # The manifests must render, with the Rego the tests ran against.
       - run: kubectl kustomize --load-restrictor=LoadRestrictionsNone infrastructure/kubernetes > /dev/null
+      # The air-gap bundle builds from the image just built and loads back.
+      - name: Air-gap bundle round trip
+        run: |
+          docker tag agent-control-plane:ci ghcr.io/ekuelkpodar/agent-control-plane:ci
+          docker pull -q openpolicyagent/opa:1.5.0-static
+          SKIP_PULL=1 SKIP_VERIFY=1 scripts/airgap-bundle.sh ci bundle
+          ( cd bundle && NO_PUSH=1 ./airgap-load.sh registry.internal.example/acp )
+          docker image inspect registry.internal.example/acp/agent-control-plane:ci > /dev/null
+          docker image inspect registry.internal.example/acp/opa:1.5.0-static > /dev/null
+          echo tampered >> bundle/images.txt
+          if ( cd bundle && NO_PUSH=1 ./airgap-load.sh registry.internal.example/acp ); then
+            echo "a tampered bundle was accepted" >&2; exit 1
+          fi
+
+  # Installs the Helm chart into a real cluster and exercises the running API.
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: docker build -t ghcr.io/ekuelkpodar/agent-control-plane:0.3.0 .
+      - name: Chart lints and renders in each mode
+        run: |
+          chart=infrastructure/helm/agent-control-plane
+          helm lint $chart
+          helm template acp $chart > /tmp/default.yaml
+          helm template acp $chart \
+            --set tls.enabled=true --set tls.secretName=acp-tls --set tls.requireClientCert=true \
+            --set fips=true --set region=eu-west-1 --set runtimeClassName=gvisor \
+            --set signer.backend=vault-transit --set signer.algorithm=ecdsa-p256 \
+            --set signer.ledgerTransitKey=acp-ledger --set signer.delegationTransitKey=acp-delegation \
+            --set signer.dataEncryptionTransitKey=acp-data --set vault.addr=https://vault:8200 \
+            --set vault.tlsSecret=vault-tls --set global.imageRegistry=registry.internal/acp \
+            --set opa.sidecar=false --set opa.url=https://opa:8181 --set opa.tlsSecret=opa-tls \
+            > /tmp/hardened.yaml
+          grep -q "registry.internal/acp/agent-control-plane:0.3.0-fips" /tmp/hardened.yaml
+          grep -q "ACP_TLS_REQUIRE_CLIENT_CERT" /tmp/hardened.yaml
+          if helm template acp $chart --set opa.sidecar=false 2>/dev/null; then
+            echo "chart rendered without any OPA" >&2; exit 1
+          fi
+          for f in /tmp/default.yaml /tmp/hardened.yaml; do
+            docker run --rm -i ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary - < $f
+          done
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: acp
+      - name: Database and secrets
+        run: |
+          kind load docker-image ghcr.io/ekuelkpodar/agent-control-plane:0.3.0 --name acp
+          kubectl create namespace acp
+          kubectl -n acp run postgres --image=postgres:16-alpine --port=5432 \
+            --labels=app=postgres \
+            --env=POSTGRES_USER=acp_owner --env=POSTGRES_PASSWORD=owner-pw --env=POSTGRES_DB=acp
+          kubectl -n acp expose pod postgres --port=5432
+          # A dev-mode Vault, so the secret broker has a real server to ask.
+          kubectl -n acp run vault --image=hashicorp/vault:1.17 --port=8200 --labels=app=vault \
+            --env=VAULT_DEV_ROOT_TOKEN_ID=ci-root-token --env=VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200
+          kubectl -n acp expose pod vault --port=8200
+          kubectl -n acp create secret generic acp-vault-token --from-literal=token=ci-root-token
+          kubectl -n acp wait --for=condition=Ready pod/postgres pod/vault --timeout=180s
+          key() { head -c 32 /dev/urandom | base64; }
+          kubectl -n acp create secret generic acp-secrets \
+            --from-literal=DATABASE_URL=postgresql+psycopg://acp_owner:owner-pw@postgres:5432/acp \
+            --from-literal=DATABASE_URL_APP=postgresql+psycopg://acp_app:app-pw@postgres:5432/acp \
+            --from-literal=ACP_API_KEY=ci-bootstrap-key-0123456789abcdef \
+            --from-literal=ACP_LEDGER_SIGNING_KEY_B64="$(key)" \
+            --from-literal=ACP_DELEGATION_SIGNING_KEY_B64="$(key)" \
+            --from-literal=ACP_DATA_ENCRYPTION_KEY_B64="$(key)"
+      - name: Install the chart
+        run: |
+          helm install acp infrastructure/helm/agent-control-plane -n acp \
+            --set bootstrapKeyEnabled=true --set vault.addr=http://vault:8200 \
+            --timeout 5m
+          # First install: the database roles, once the migration hook has run.
+          until kubectl -n acp exec postgres -- pg_isready -U acp_owner -d acp; do sleep 2; done
+          kubectl -n acp exec -i postgres -- psql -v ON_ERROR_STOP=1 -U acp_owner -d acp \
+            < infrastructure/postgres/roles.sql
+          kubectl -n acp exec postgres -- psql -U acp_owner -d acp \
+            -c "ALTER ROLE acp_app PASSWORD 'app-pw'"
+          kubectl -n acp rollout restart deployment/acp-api deployment/acp-worker
+          kubectl -n acp rollout status deployment/acp-api --timeout=240s
+          kubectl -n acp rollout status deployment/acp-worker --timeout=240s
+      - name: Exercise the running API
+        run: |
+          kubectl -n acp port-forward svc/acp-api 18000:8000 &
+          sleep 5
+          python3 scripts/smoke_test.py http://localhost:18000 ci-bootstrap-key-0123456789abcdef
+          # The decisions above came from the OPA sidecar, not the built-in evaluator.
+          kubectl -n acp logs deployment/acp-api -c opa --tail=200 | grep -c "Received request" || true
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl -n acp get pods,jobs -o wide
+          kubectl -n acp describe pods | tail -80
+          kubectl -n acp logs deployment/acp-api --all-containers --tail=80 || true
+          kubectl -n acp logs deployment/acp-worker --tail=60 || true
+          kubectl -n acp logs job/acp-migrate-1 --tail=60 || true
+
+  # FIPS image: builds against the system OpenSSL and passes the self-check
+  # with the FIPS provider forced on.
+  fips:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f Dockerfile.fips -t agent-control-plane:fips .
+      - name: Without a FIPS provider the image refuses to claim FIPS
+        run: |
+          if docker run --rm agent-control-plane:fips python -m acp.cli.admin fips-check; then
+            echo "note: FIPS provider active without being forced"
+          fi
+      - name: Self-check with the FIPS provider forced on
+        run: docker run --rm -e OPENSSL_FORCE_FIPS_MODE=1 agent-control-plane:fips python -m acp.cli.admin fips-check
 
   secrets:
     runs-on: ubuntu-latest

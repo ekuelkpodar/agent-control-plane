@@ -4,6 +4,59 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and versioning follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] — Enterprise controls
+
+Implements the items the 0.2.0 report listed as partly done, not implemented
+or unverified. `SECURITY.md` ("Limits you should know about") lists what is
+still not covered.
+
+### Upgrade notes
+- From 0.2: `alembic upgrade head`, then `acp-admin reseal` once. Stored policy
+  bundles are refused until sealed.
+- From 0.1: `acp-admin upgrade-from-0.1` imports a 0.1 database and keeps its
+  ledger as a verifiable archive anchored in the new chain. Ledgers and
+  databases from 0.1 no longer have to be recreated.
+- Approval requests that still send `decided_by` are accepted; the field is
+  ignored.
+- Production now requires TLS on the API listener or
+  `ACP_TLS_TERMINATED_UPSTREAM=true`, and an approved model for every agent.
+- The image starts with `python -m acp.api`.
+
+### Added
+- Key custody: Vault Transit signer and key wrapper; ECDSA P-256 as an
+  alternative to Ed25519; AES-256-GCM envelope encryption.
+- RFC 3161 trusted timestamps on audit checkpoints, verified offline.
+- Sealed tenant policy bundles; shadow bundles and a shadow OPA with a
+  divergence report.
+- Approval delegation and escalation; step approvals bound to the action hash.
+- Audit spool for denials when the ledger is unavailable; database-backed
+  failed-login throttle; strict (allow-list) redaction and a detector hook.
+- Vault dynamic secrets with lease revocation; HTTP tool runtime with egress
+  allow-list; sandboxed subprocess tool runtime.
+- Model inventory with independent approval; tenant region pinning; agent
+  drift monitoring.
+- SAML 2.0 service provider (IdP-initiated); SCIM 2.0 Users and Groups;
+  `identity_provisioner` role.
+- TLS and mutual TLS on the API listener; client certificates to OPA and Vault.
+- Helm chart; FIPS image (`Dockerfile.fips`) and `acp-admin fips-check`;
+  air-gap bundle scripts; `scripts/smoke_test.py`.
+- Migration `0003_enterprise_controls`.
+
+### Fixed
+- A failed tool call rolled back its own `ToolFailed` audit entry and refund.
+- Sandbox limits were applied with `preexec_fn`, which can deadlock a
+  multi-threaded server.
+- Database guards failed on a fresh `alembic upgrade head` once the models
+  described tables newer than the guard migration.
+- The base image carried a fixable high-severity OS advisory; images now apply
+  distribution security updates at build.
+
+### Verified in CI (see the `ci` workflow)
+Tests against real OPA, PostgreSQL 16 and Vault (Transit, KV, database dynamic
+credentials); the image build and scan; a Helm install into a kind cluster
+followed by the smoke test; the air-gap bundle round trip; the FIPS image
+build. Not run: the release workflow (needs a version tag).
+
 ## [0.2.0] — Regulated-environment hardening
 
 Implements the findings of `docs/research/regulated-enterprise-readiness.md`.

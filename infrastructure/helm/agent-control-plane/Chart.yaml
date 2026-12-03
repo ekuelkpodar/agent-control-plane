@@ -1,0 +1,7 @@
+apiVersion: v2
+name: agent-control-plane
+description: Governance control plane for AI agents (API, worker, OPA sidecar, migrations)
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+kubeVersion: ">=1.27.0-0"

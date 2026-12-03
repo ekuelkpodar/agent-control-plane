@@ -78,7 +78,7 @@ def record_event(
 ) -> Event:
     """Write the domain event (selective event sourcing) + outbox row, then publish.
     Payloads are redacted before they are stored or published."""
-    payload = redact(payload or {})
+    payload = redact(payload or {}, plaintext_sink=True)  # the event log is not encrypted
     event = Event(
         id=new_id(), tenant_id=tenant_id, type=event_type, task_id=task_id,
         agent_id=agent_id, correlation_id=correlation_id, payload=payload or {},

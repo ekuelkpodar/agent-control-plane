@@ -8,6 +8,7 @@ from acp.core.container import AppContainer
 from acp.core.errors import PolicyDenied
 from acp.core.tenant import TenantContext
 from acp.db import bind_tenant
+from acp.governance import spool
 from acp.governance.permissions import role_allows
 
 
@@ -45,14 +46,11 @@ def require(permission: str):
         tenant: TenantContext = request.state.tenant
         if role_allows(tenant.role, permission):
             return tenant
-        with container.session() as session:
-            bind_tenant(session, tenant.tenant_id)
-            container.audit_ledger.append(
-                session, tenant_id=tenant.tenant_id, event_type="PermissionDenied",
-                actor={"type": tenant.auth_method, "principal": tenant.principal,
-                       "role": tenant.role},
-                action=permission, inputs={"path": request.url.path}, result="denied")
-            session.commit()
+        spool.audit_denial(
+            container, tenant_id=tenant.tenant_id, event_type="PermissionDenied",
+            actor={"type": tenant.auth_method, "principal": tenant.principal,
+                   "role": tenant.role},
+            action=permission, inputs={"path": request.url.path})
         raise PolicyDenied(f"role {tenant.role!r} lacks permission {permission!r}")
 
     _guard.acp_permission = permission

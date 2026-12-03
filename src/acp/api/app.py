@@ -14,10 +14,22 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from acp import __version__
-from acp.api.middleware import AuthMiddleware, CorrelationMiddleware
-from acp.api.routers import admin, agents, approvals, audit, cost, evaluations, tasks, tools
+from acp.api.middleware import AuthMiddleware, CorrelationMiddleware, ResidencyGate
+from acp.api.routers import (
+    admin,
+    agents,
+    approvals,
+    audit,
+    cost,
+    evaluations,
+    models,
+    scim,
+    sso,
+    tasks,
+    tools,
+)
 from acp.core.config import Settings, settings
-from acp.core.container import AppContainer, build_container
+from acp.core.container import build_container
 from acp.core.errors import (
     ApprovalRequired,
     BudgetExhausted,
@@ -27,8 +39,8 @@ from acp.core.errors import (
     PolicyDenied,
     SecurityViolation,
 )
-from acp.db import bind_tenant
-from acp.identity import Authenticator
+from acp.governance import spool
+from acp.identity import Authenticator, build_throttle
 
 log = logging.getLogger(__name__)
 
@@ -47,10 +59,13 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     )
     app.state.container = container
 
+    app.state.residency = ResidencyGate(cfg.region, container.session_factory)
     app.add_middleware(CorrelationMiddleware)
     app.add_middleware(AuthMiddleware,
                        authenticator=Authenticator(cfg, container.session_factory),
-                       max_failures_per_minute=cfg.auth_max_failures_per_minute)
+                       max_failures_per_minute=cfg.auth_max_failures_per_minute,
+                       throttle=build_throttle(cfg, container.session_factory),
+                       residency=app.state.residency)
 
     # ---- error mapping (fail-closed semantics preserved over HTTP) ----
     @app.exception_handler(NotFound)
@@ -61,26 +76,15 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     async def _security(request, exc):
         # Any cross-tenant access attempt = SecurityViolationDetected event + deny.
         ctx = getattr(request.state, "tenant", None)
-        try:
-            container: AppContainer = request.app.state.container
-            tenant_id = ctx.tenant_id if ctx else "unknown"
-            principal = ctx.principal if ctx else "unauthenticated"
-            with container.session() as session:
-                bind_tenant(session, tenant_id)
-                container.audit_ledger.append(
-                    session, tenant_id=tenant_id, event_type="SecurityViolationDetected",
-                    actor={"type": "principal", "principal": principal},
-                    action=request.url.path, inputs={"detail": str(exc)}, result="denied")
-                from acp.events import record_event as _record
-                _record(session, container.event_bus, tenant_id=tenant_id,
-                        event_type="SecurityViolationDetected",
-                        payload={"detail": str(exc), "path": request.url.path})
-                session.commit()
-        except Exception as audit_exc:
-            # The request is denied either way; an unrecorded denial is an
-            # operational alarm, not a silent condition.
-            log.error("AUDIT WRITE FAILED for security violation on %s: %s",
-                      request.url.path, audit_exc)
+        # Recorded in the ledger, or spooled to disk and replayed if the ledger
+        # cannot be written right now. The request is denied either way.
+        spool.audit_denial(
+            request.app.state.container,
+            tenant_id=ctx.tenant_id if ctx else "unknown",
+            event_type="SecurityViolationDetected",
+            actor={"type": "principal", "principal": ctx.principal if ctx else "unauthenticated"},
+            action=request.url.path, inputs={"detail": str(exc)},
+            event_payload={"detail": str(exc), "path": request.url.path})
         return JSONResponse({"detail": f"security violation: {exc}"}, status_code=403)
 
     @app.exception_handler(PolicyDenied)
@@ -116,6 +120,9 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.include_router(cost.router, prefix="/api/v1")
     app.include_router(evaluations.router, prefix="/api/v1")
     app.include_router(admin.router, prefix="/api/v1")
+    app.include_router(models.router, prefix="/api/v1")
+    app.include_router(scim.router)
+    app.include_router(sso.router)
 
     @app.get("/.well-known/jwks.json", include_in_schema=False)
     def _jwks():
@@ -142,6 +149,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     @app.on_event("startup")
     async def _startup():
         log.info("ACP api startup (version=%s, planner=%s)", __version__, cfg.planner)
+        spool.drain(container)  # audit records spooled before a restart
 
     return app
 
@@ -149,11 +157,37 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 app = create_app()
 
 
+def tls_options(cfg) -> dict:
+    """uvicorn TLS arguments from settings. With a client CA configured the
+    listener verifies client certificates; with tls_require_client_cert it
+    refuses connections that present none (mutual TLS)."""
+    import ssl
+
+    if not (cfg.tls_cert_file and cfg.tls_key_file):
+        if cfg.tls_require_client_cert or cfg.tls_client_ca_file:
+            raise RuntimeError("client certificate verification needs ACP_TLS_CERT_FILE "
+                               "and ACP_TLS_KEY_FILE")
+        return {}
+    opts: dict = {"ssl_certfile": cfg.tls_cert_file, "ssl_keyfile": cfg.tls_key_file,
+                  "ssl_version": ssl.PROTOCOL_TLS_SERVER,
+                  # TLS 1.2+ AEAD suites with forward secrecy (TLS 1.3 suites are always on).
+                  "ssl_ciphers": "ECDHE+AESGCM:ECDHE+CHACHA20"}
+    if cfg.tls_require_client_cert and not cfg.tls_client_ca_file:
+        raise RuntimeError("ACP_TLS_REQUIRE_CLIENT_CERT needs ACP_TLS_CLIENT_CA_FILE")
+    if cfg.tls_client_ca_file:
+        opts["ssl_ca_certs"] = cfg.tls_client_ca_file
+        opts["ssl_cert_reqs"] = (ssl.CERT_REQUIRED if cfg.tls_require_client_cert
+                                 else ssl.CERT_OPTIONAL)
+    return opts
+
+
 def main() -> None:
     import os
 
     import uvicorn
 
+    from acp.core.config import settings as cfg
+
     # Loopback unless told otherwise; containers set ACP_HOST=0.0.0.0 explicitly.
     uvicorn.run("acp.api.app:app", host=os.environ.get("ACP_HOST", "127.0.0.1"),
-                port=int(os.environ.get("ACP_PORT", "8000")))
+                port=int(os.environ.get("ACP_PORT", "8000")), **tls_options(cfg))

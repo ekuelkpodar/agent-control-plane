@@ -7,14 +7,15 @@ from dataclasses import dataclass, field
 
 from acp.core import posture
 from acp.core.config import Settings
-from acp.core.crypto import Ed25519Signer, EnvelopeCipher, KeyRing
+from acp.core.crypto import KeyRing, build_cipher, build_signer, build_vault_client
+from acp.core.utils import configure_redaction
 from acp.db import get_engine, get_session_factory, init_db
 from acp.evaluation import run_evaluation  # noqa: F401  (re-export for services)
 from acp.events import EventBus, InProcessEventBus, RedisStreamsEventBus
 from acp.governance.audit import AuditLedger
 from acp.governance.delegation import DelegationIssuer
 from acp.governance.integrity import RegistrySealer
-from acp.governance.policy import build_policy_engine
+from acp.governance.policy import build_policy_engine, build_shadow_policy_engine
 from acp.governance.risk import RiskEngine
 from acp.governance.secrets import build_secret_broker
 from acp.knowledge import KnowledgeService
@@ -23,7 +24,8 @@ from acp.memory import PostgresMemoryStore
 from acp.observability import configure_observability
 from acp.planner import build_planner
 from acp.router import WeightedRouter
-from acp.tools import LocalFunctionToolExecutor
+from acp.tools import LocalFunctionToolExecutor  # noqa: F401  (re-export)
+from acp.tools.runtime import DispatchingToolExecutor
 from acp.workflow import PostgresDurableRunner
 
 
@@ -38,7 +40,7 @@ class AppContainer:
     delegation_issuer: DelegationIssuer = field(repr=False)
     secret_broker: object = field(repr=False)
     sealer: RegistrySealer = field(repr=False)
-    tool_executor: LocalFunctionToolExecutor = field(repr=False)
+    tool_executor: DispatchingToolExecutor = field(repr=False)
     planner: object = field(repr=False)
     router: WeightedRouter = field(repr=False)
     workflow_runner: PostgresDurableRunner = field(repr=False)
@@ -46,6 +48,7 @@ class AppContainer:
     knowledge: KnowledgeService = field(repr=False)
     learning: LearningService = field(repr=False)
     posture_findings: list = field(default_factory=list, repr=False)
+    shadow_policy_engine: object = field(default=None, repr=False)
 
     def session(self):
         return self.session_factory()
@@ -63,6 +66,10 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
                 "refusing to start in production with an insecure configuration:\n  - "
                 + "\n  - ".join(problems))
     configure_observability(otlp_endpoint=settings.otlp_endpoint)
+    configure_redaction(strict=settings.redaction_strict,
+                        public_keys=settings.redaction_public_keys,
+                        extra_patterns=settings.redaction_extra_patterns,
+                        detector=settings.redaction_detector)
     if settings.auto_migrate and not settings.is_production:
         init_db(settings.database_url)  # production schema is managed by Alembic only
     session_factory = get_session_factory(settings.database_url)
@@ -70,10 +77,17 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
 
     policy_engine = build_policy_engine(settings)
     risk_engine = RiskEngine(settings)
-    ledger_signer = Ed25519Signer(settings.ledger_signing_key_b64, purpose="Audit ledger")
+    uses_vault = (settings.signer_backend.lower() == "vault-transit"
+                  or bool(settings.data_encryption_transit_key))
+    vault = build_vault_client(settings) if uses_vault else None
+    ledger_signer = build_signer(settings, purpose="Audit ledger", vault=vault,
+                                 seed_b64=settings.ledger_signing_key_b64,
+                                 transit_key=settings.ledger_transit_key)
     retired = KeyRing([k for k in settings.ledger_verify_keys_b64.split(",") if k.strip()])
-    ledger = AuditLedger(ledger_signer, retired,
-                         EnvelopeCipher(settings.data_encryption_key_b64))
+    from acp.governance.timestamp import TimestampAuthority
+
+    ledger = AuditLedger(ledger_signer, retired, build_cipher(settings, vault),
+                         tsa=TimestampAuthority.from_settings(settings))
     if settings.redis_url:
         event_bus: EventBus = RedisStreamsEventBus(settings.redis_url)
     else:
@@ -86,11 +100,13 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
         risk_engine=risk_engine,
         audit_ledger=ledger,
         event_bus=event_bus,
-        delegation_issuer=DelegationIssuer(
-            Ed25519Signer(settings.delegation_signing_key_b64, purpose="Delegation token")),
+        delegation_issuer=DelegationIssuer(build_signer(
+            settings, purpose="Delegation token", vault=vault,
+            seed_b64=settings.delegation_signing_key_b64,
+            transit_key=settings.delegation_transit_key)),
         secret_broker=build_secret_broker(settings),
         sealer=RegistrySealer(ledger_signer, ledger.keyring),
-        tool_executor=LocalFunctionToolExecutor(),
+        tool_executor=DispatchingToolExecutor(settings),
         planner=build_planner(settings.planner),
         router=WeightedRouter(),
         workflow_runner=PostgresDurableRunner(settings),
@@ -98,5 +114,6 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
         knowledge=KnowledgeService(),
         learning=LearningService(policy_engine),
         posture_findings=findings,
+        shadow_policy_engine=build_shadow_policy_engine(settings),
     )
     return container

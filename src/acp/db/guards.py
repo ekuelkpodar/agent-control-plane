@@ -31,10 +31,19 @@ def rls_tables() -> list[str]:
     )
 
 
+def _existing(conn: Connection, tables) -> list[str]:
+    """Guards are (re)installed by several migrations; at an older revision
+    some of the tables the models describe do not exist yet."""
+    from sqlalchemy import inspect
+
+    present = set(inspect(conn).get_table_names())
+    return [t for t in tables if t in present]
+
+
 def install_guards(conn: Connection) -> None:
     dialect = conn.dialect.name
     if dialect == "sqlite":
-        for table in APPEND_ONLY_TABLES:
+        for table in _existing(conn, APPEND_ONLY_TABLES):
             for op in ("UPDATE", "DELETE"):
                 conn.execute(text(
                     f"CREATE TRIGGER IF NOT EXISTS {table}_no_{op.lower()} "
@@ -50,7 +59,7 @@ def install_guards(conn: Connection) -> None:
                 USING ERRCODE = 'insufficient_privilege';
         END;
         $$ LANGUAGE plpgsql"""))
-    for table in APPEND_ONLY_TABLES:
+    for table in _existing(conn, APPEND_ONLY_TABLES):
         conn.execute(text(f"DROP TRIGGER IF EXISTS {table}_append_only ON {table}"))
         conn.execute(text(
             f"CREATE TRIGGER {table}_append_only BEFORE UPDATE OR DELETE ON {table} "
@@ -59,7 +68,7 @@ def install_guards(conn: Connection) -> None:
         conn.execute(text(
             f"CREATE TRIGGER {table}_no_truncate BEFORE TRUNCATE ON {table} "
             f"FOR EACH STATEMENT EXECUTE FUNCTION acp_append_only()"))
-    for table in rls_tables():
+    for table in _existing(conn, rls_tables()):
         conn.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
         conn.execute(text(f"DROP POLICY IF EXISTS tenant_isolation ON {table}"))
         conn.execute(text(
@@ -77,10 +86,10 @@ def remove_guards(conn: Connection) -> None:
         return
     if dialect != "postgresql":
         return
-    for table in APPEND_ONLY_TABLES:
+    for table in _existing(conn, APPEND_ONLY_TABLES):
         conn.execute(text(f"DROP TRIGGER IF EXISTS {table}_append_only ON {table}"))
         conn.execute(text(f"DROP TRIGGER IF EXISTS {table}_no_truncate ON {table}"))
-    for table in rls_tables():
+    for table in _existing(conn, rls_tables()):
         conn.execute(text(f"DROP POLICY IF EXISTS tenant_isolation ON {table}"))
         conn.execute(text(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"))
     conn.execute(text("DROP FUNCTION IF EXISTS acp_append_only()"))

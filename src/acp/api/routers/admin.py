@@ -11,9 +11,9 @@ from acp.api.routers._common import audit_admin, http_error
 from acp.api.schemas import ApiKeyCreate, KillSwitch, PolicyPut
 from acp.core.container import AppContainer
 from acp.core.tenant import TenantContext
-from acp.core.utils import digest, new_id, utcnow
+from acp.core.utils import utcnow
 from acp.db.models import ApiKey, PolicyBundle
-from acp.governance import killswitch
+from acp.governance import killswitch, policy_store
 from acp.governance.permissions import ROLE_PERMISSIONS, ROLE_RANK, ROLES, role_allows
 from acp.identity import create_api_key
 
@@ -94,18 +94,24 @@ def revoke_key(key_id: str, session: Session = Depends(get_session),
 
 def _policy_dict(row: PolicyBundle) -> dict:
     return {"id": row.id, "name": row.name, "version": row.version, "content": row.content,
-            "bundle_hash": row.bundle_hash, "created_by": row.created_by,
+            "bundle_hash": row.bundle_hash, "mode": row.mode, "created_by": row.created_by,
+            "sealed_by_key": (row.integrity_sig or "").partition(":")[0] or None,
             "created_at": row.created_at.isoformat()}
 
 
 @router.get("/policies")
 def get_policy(session: Session = Depends(get_session),
-               tenant: TenantContext = Depends(require("policies.read"))):
+               tenant: TenantContext = Depends(require("policies.read")),
+               container: AppContainer = Depends(get_container)):
     rows = session.execute(
         select(PolicyBundle).where(PolicyBundle.tenant_id == tenant.tenant_id)
         .order_by(PolicyBundle.version.desc())).scalars().all()
-    return {"current": _policy_dict(rows[0]) if rows else None,
-            "history": [{"version": r.version, "bundle_hash": r.bundle_hash,
+    current = next((r for r in rows if r.mode == "active"), None)
+    cand = policy_store.shadow(session, container.sealer, tenant.tenant_id)
+    return {"current": _policy_dict(current) if current else None,
+            "current_intact": policy_store.intact(container.sealer, current) if current else None,
+            "shadow": _policy_dict(cand) if cand else None,
+            "history": [{"version": r.version, "bundle_hash": r.bundle_hash, "mode": r.mode,
                          "created_by": r.created_by, "created_at": r.created_at.isoformat()}
                         for r in rows]}
 
@@ -115,20 +121,90 @@ def put_policy(body: PolicyPut, session: Session = Depends(get_session),
                tenant: TenantContext = Depends(require("policies.manage")),
                container: AppContainer = Depends(get_container)):
     """Publish a new version of the tenant policy (tool allow/deny lists,
-    approval thresholds, max risk level). Versions are immutable; the full
-    content and its hash are recorded in the audit ledger."""
-    latest = session.execute(
-        select(PolicyBundle.version).where(PolicyBundle.tenant_id == tenant.tenant_id)
-        .order_by(PolicyBundle.version.desc()).limit(1)).scalar_one_or_none()
-    row = PolicyBundle(id=new_id(), tenant_id=tenant.tenant_id, name=body.name,
-                       version=(latest or 0) + 1, content=body.content,
-                       bundle_hash=digest(body.content), created_by=tenant.principal)
-    session.add(row)
-    audit_admin(container, session, tenant, event_type="PolicyChanged", action="policy.publish",
+    approval thresholds, max risk level). ``mode: "shadow"`` publishes a
+    candidate that is evaluated alongside the active policy and never enforced.
+    Versions are sealed; the content and its hash are recorded in the ledger."""
+    try:
+        row = policy_store.publish(session, container.sealer, tenant_id=tenant.tenant_id,
+                                   name=body.name, content=body.content,
+                                   created_by=tenant.principal, mode=body.mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    audit_admin(container, session, tenant,
+                event_type="PolicyChanged" if row.mode == "active" else "PolicyShadowPublished",
+                action="policy.publish",
                 inputs={"version": row.version, "bundle_hash": row.bundle_hash,
-                        "content": body.content})
+                        "mode": row.mode, "content": body.content})
     session.commit()
     return _policy_dict(row)
+
+
+@router.get("/policies/shadow/report")
+def shadow_report(limit: int = 5000, session: Session = Depends(get_session),
+                  tenant: TenantContext = Depends(require("policies.read"))):
+    """How the shadowed policy would have decided, over the most recent
+    ``limit`` policy evaluations that carried a shadow result."""
+    from acp.db.models import AuditEntry
+
+    rows = session.execute(
+        select(AuditEntry).where(AuditEntry.tenant_id == tenant.tenant_id,
+                                 AuditEntry.event_type == "PolicyEvaluated")
+        .order_by(AuditEntry.seq.desc()).limit(max(1, min(limit, 50000)))).scalars().all()
+    report: dict = {}
+    for row in rows:
+        shadowed = (row.policy or {}).get("shadow")
+        if not shadowed:
+            continue
+        for source in ("tenant_policy", "engine"):
+            cand = shadowed.get(source)
+            if not cand:
+                continue
+            key = (f"tenant_policy v{cand.get('version')}" if source == "tenant_policy"
+                   else f"engine {str(cand.get('version_hash'))[:12]}")
+            agg = report.setdefault(key, {"evaluated": 0, "diverged": 0, "errors": 0,
+                                          "transitions": {}, "examples": []})
+            agg["evaluated"] += 1
+            if "error" in cand:
+                agg["errors"] += 1
+            elif cand.get("diverges"):
+                agg["diverged"] += 1
+                t = f"{shadowed.get('enforced')} -> {cand.get('decision')}"
+                agg["transitions"][t] = agg["transitions"].get(t, 0) + 1
+                if len(agg["examples"]) < 10:
+                    agg["examples"].append({"audit_seq": row.seq, "action": row.action,
+                                            "transition": t, "reasons": cand.get("reasons")})
+    return {"candidates": report}
+
+
+@router.post("/policies/shadow/promote")
+def promote_shadow(session: Session = Depends(get_session),
+                   tenant: TenantContext = Depends(require("policies.manage")),
+                   container: AppContainer = Depends(get_container)):
+    """Make the shadow candidate the enforced policy (as a new sealed version)."""
+    cand = policy_store.shadow(session, container.sealer, tenant.tenant_id)
+    if cand is None:
+        raise HTTPException(404, "no shadow policy to promote")
+    row = policy_store.publish(session, container.sealer, tenant_id=tenant.tenant_id,
+                               name=cand.name, content=dict(cand.content),
+                               created_by=tenant.principal)
+    audit_admin(container, session, tenant, event_type="PolicyChanged", action="policy.promote",
+                inputs={"version": row.version, "bundle_hash": row.bundle_hash,
+                        "promoted_from_shadow_version": cand.version, "content": row.content})
+    session.commit()
+    return _policy_dict(row)
+
+
+@router.delete("/policies/shadow")
+def discard_shadow(session: Session = Depends(get_session),
+                   tenant: TenantContext = Depends(require("policies.manage")),
+                   container: AppContainer = Depends(get_container)):
+    cand = policy_store.discard_shadow(session, container.sealer, tenant.tenant_id)
+    if cand is None:
+        raise HTTPException(404, "no shadow policy")
+    audit_admin(container, session, tenant, event_type="PolicyShadowDiscarded",
+                action="policy.shadow.discard", inputs={"version": cand.version})
+    session.commit()
+    return {"discarded_version": cand.version}
 
 
 # ---------------------------------------------------------------- kill switches

@@ -28,7 +28,8 @@ def _read_jsonl(path: str) -> list[dict]:
         return [json.loads(line) for line in fh if line.strip()]
 
 
-def run(export_path: str, keys_path: str, checkpoint_paths: list[str]) -> dict:
+def run(export_path: str, keys_path: str, checkpoint_paths: list[str],
+        tsa_certs: str | None = None, require_timestamps: bool = False) -> dict:
     with open(keys_path, encoding="utf-8") as fh:
         keys = json.load(fh)
     keyring = KeyRing(list((keys.get("keys") or keys).values()))
@@ -44,7 +45,14 @@ def run(export_path: str, keys_path: str, checkpoint_paths: list[str]) -> dict:
     checkpoints = [cp for p in checkpoint_paths for cp in _read_jsonl(p)]
     tenants = {e["tenant_id"] for e in entries} | set(heads)
     checkpoints = [cp for cp in checkpoints if cp.get("tenant_id") in tenants]
-    out = verify_chain(entries, keyring, heads=heads or None, checkpoints=checkpoints)
+    tsa = None
+    if tsa_certs:
+        from acp.governance.timestamp import TimestampAuthority
+
+        with open(tsa_certs, "rb") as fh:
+            tsa = TimestampAuthority(None, fh.read())
+    out = verify_chain(entries, keyring, heads=heads or None, checkpoints=checkpoints,
+                       tsa=tsa, require_timestamps=require_timestamps)
     out["head_checked"] = bool(heads)
     out["checkpoints_checked"] = len(checkpoints)
     return out
@@ -55,8 +63,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("export")
     ap.add_argument("--keys", required=True)
     ap.add_argument("--checkpoints", nargs="*", default=[])
+    ap.add_argument("--tsa-certs", help="PEM bundle of trusted time-stamping certificates; "
+                    "verifies the RFC 3161 token on each checkpoint")
+    ap.add_argument("--require-timestamps", action="store_true",
+                    help="fail if a checkpoint has no verifiable trusted time-stamp")
     args = ap.parse_args(argv)
-    result = run(args.export, args.keys, args.checkpoints)
+    result = run(args.export, args.keys, args.checkpoints, args.tsa_certs,
+                 args.require_timestamps)
     print(json.dumps(result, indent=2))
     if result["ok"] and not result["head_checked"] and not result["checkpoints_checked"]:
         print("warning: no chain head or checkpoint supplied; truncation cannot be ruled out",

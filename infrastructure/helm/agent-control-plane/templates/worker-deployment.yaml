@@ -1,0 +1,46 @@
+# The worker spans tenants (outbox, queued tasks, checkpoints, retention), so it
+# connects as the table-owning role.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "acp.name" . }}-worker
+  labels:
+    {{- include "acp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: {{ .Values.worker.replicas }}
+  selector:
+    matchLabels:
+      {{- include "acp.selector" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "acp.labels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      {{- include "acp.podSecurity" . | nindent 6 }}
+      containers:
+        - name: worker
+          image: {{ include "acp.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "acp.worker"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "acp.name" . }}-config
+          env:
+            {{- include "acp.secretEnv" (dict "root" . "dbKey" "DATABASE_URL") | nindent 12 }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          {{- include "acp.containerSecurity" . | nindent 10 }}
+          volumeMounts:
+            {{- include "acp.commonMounts" . | nindent 12 }}
+            - name: checkpoints
+              mountPath: /var/lib/acp/checkpoints
+      volumes:
+        {{- include "acp.commonVolumes" . | nindent 8 }}
+        - name: checkpoints
+          persistentVolumeClaim:
+            claimName: {{ include "acp.checkpointsClaim" . }}

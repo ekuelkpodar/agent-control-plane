@@ -27,7 +27,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/usr/local/bin:$PATH"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Security updates published since the base image was built are applied here;
+# the image scan in CI fails the build when a fixable one is left.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
         libpq5 wget \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 acp
@@ -46,5 +48,7 @@ ENV PYTHONPATH=/app/src:/app/apps
 USER acp
 EXPOSE 8000
 
-# Default command is overridden per-service in docker-compose.yml.
-CMD ["uvicorn", "acp.api:app", "--host", "0.0.0.0", "--port", "8000"]
+# Serves on all interfaces inside the container; TLS and client-certificate
+# verification come from ACP_TLS_* (see docs/deployment/production.md).
+ENV ACP_HOST=0.0.0.0 ACP_PORT=8000
+CMD ["python", "-m", "acp.api"]

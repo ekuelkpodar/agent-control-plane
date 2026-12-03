@@ -1,0 +1,18 @@
+{{- if not .Values.checkpoints.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "acp.name" . }}-checkpoints
+  labels:
+    {{- include "acp.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.checkpoints.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.checkpoints.size }}
+{{- end }}

@@ -1,0 +1,60 @@
+# FIPS variant. Read docs/deployment/fips.md first: this image does not make a
+# deployment FIPS-compliant by itself.
+#
+# What it does: builds on Red Hat UBI 9, whose OpenSSL carries a FIPS 140-3
+# validated provider, and compiles `cryptography` and the PostgreSQL driver
+# against that system OpenSSL instead of the copies bundled in their wheels.
+# When the host kernel runs in FIPS mode (fips=1), UBI's OpenSSL switches the
+# FIPS provider on, and the service (ACP_FIPS_MODE=true) refuses to start
+# unless it is on.
+#
+# Build:  docker build -f Dockerfile.fips -t agent-control-plane:<version>-fips .
+FROM registry.access.redhat.com/ubi9/python-312:latest AS builder
+
+USER 0
+ENV PIP_NO_CACHE_DIR=1
+RUN dnf install -y --setopt=tsflags=nodocs gcc openssl-devel libffi-devel libpq-devel \
+        cargo rust python3.12-devel \
+    && dnf clean all
+WORKDIR /build
+COPY requirements.lock pyproject.toml README.md ./
+COPY src/ ./src/
+# Same pinned, hash-verified versions as the standard image, except:
+#  * cryptography is built from source so it links the system (validated)
+#    OpenSSL rather than the copy bundled in its wheel;
+#  * psycopg-binary (bundles its own libpq and OpenSSL) is removed, so psycopg
+#    uses the system libpq;
+#  * PyNaCl (libsodium, only used to read pre-0.3 ciphertext) is removed.
+RUN pip install --prefix=/install --no-warn-script-location --require-hashes \
+        --no-binary cryptography -r requirements.lock \
+    && pip install --prefix=/install --no-warn-script-location --no-deps . \
+    && find /install -maxdepth 4 \( -name 'psycopg_binary*' -o -name 'nacl' \
+            -o -iname 'pynacl*' \) -prune -exec rm -rf {} +
+
+FROM registry.access.redhat.com/ubi9/python-312:latest AS runtime
+
+USER 0
+RUN dnf upgrade -y --setopt=tsflags=nodocs \
+    && dnf install -y --setopt=tsflags=nodocs libpq openssl \
+    && dnf clean all \
+    && useradd --uid 10001 --create-home acp
+# Pure-Python packages install under lib, compiled ones under lib64.
+COPY --from=builder /install /opt/acp
+COPY src/ /app/src/
+COPY apps/ /app/apps/
+COPY alembic/ /app/alembic/
+COPY alembic.ini /app/alembic.ini
+COPY integrations/opa/policies/ /app/policies/
+COPY infrastructure/postgres/ /app/infrastructure/postgres/
+
+WORKDIR /app
+ENV PYTHONPATH=/app/src:/app/apps:/opt/acp/lib/python3.12/site-packages:/opt/acp/lib64/python3.12/site-packages \
+    PATH=/opt/acp/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    ACP_HOST=0.0.0.0 ACP_PORT=8000 \
+    ACP_FIPS_MODE=true \
+    ACP_SIGNATURE_ALGORITHM=ecdsa-p256
+USER 10001
+EXPOSE 8000
+CMD ["python", "-m", "acp.api"]

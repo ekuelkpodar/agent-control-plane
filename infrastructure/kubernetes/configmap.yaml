@@ -7,6 +7,12 @@ metadata:
 data:
   ACP_ENVIRONMENT: "production"
   ACP_AUTO_MIGRATE: "false"
+  ACP_HOST: "0.0.0.0"
+  # TLS: either mount a certificate and set ACP_TLS_CERT_FILE / ACP_TLS_KEY_FILE
+  # (plus ACP_TLS_CLIENT_CA_FILE and ACP_TLS_REQUIRE_CLIENT_CERT for mutual TLS),
+  # or declare that your mesh or ingress terminates TLS in front of the pods.
+  ACP_TLS_TERMINATED_UPSTREAM: "true"
+  ACP_REQUIRE_MODEL_APPROVAL: "true"
   # The bootstrap key is for first-time provisioning only. Mint per-principal
   # keys (POST /api/v1/api-keys) or configure OIDC, then keep this "false".
   ACP_BOOTSTRAP_KEY_ENABLED: "false"

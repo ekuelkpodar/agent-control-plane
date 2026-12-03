@@ -1,0 +1,111 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "acp.name" . }}-api
+  labels:
+    {{- include "acp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  replicas: {{ .Values.api.replicas }}
+  selector:
+    matchLabels:
+      {{- include "acp.selector" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        {{- include "acp.labels" . | nindent 8 }}
+        app.kubernetes.io/component: api
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      {{- include "acp.podSecurity" . | nindent 6 }}
+      {{- if .Values.opa.sidecar }}
+      initContainers:
+        # The policies OPA enforces are the ones shipped in (and signed with) the image.
+        - name: policies
+          image: {{ include "acp.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["cp", "-r", "/app/policies/.", "/policies/"]
+          {{- include "acp.containerSecurity" . | nindent 10 }}
+          volumeMounts:
+            - name: opa-policies
+              mountPath: /policies
+      {{- end }}
+      containers:
+        - name: api
+          image: {{ include "acp.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "acp.api"]
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: {{ include "acp.name" . }}-config
+          env:
+            {{- include "acp.secretEnv" (dict "root" . "dbKey" "DATABASE_URL_APP") | nindent 12 }}
+          {{- if .Values.tls.enabled }}
+          # The kubelet has no client certificate, so probe the socket.
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- else }}
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- end }}
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          {{- include "acp.containerSecurity" . | nindent 10 }}
+          volumeMounts:
+            {{- include "acp.commonMounts" . | nindent 12 }}
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/acp/tls
+              readOnly: true
+            {{- end }}
+        {{- if .Values.opa.sidecar }}
+        - name: opa
+          image: {{ include "acp.opaImage" . }}
+          args: ["run", "--server", "--addr=127.0.0.1:8181", "--log-level=info", "/policies"]
+          livenessProbe:
+            exec:
+              command: ["/opa", "eval", "--format=raw", "true"]
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.opa.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: opa-policies
+              mountPath: /policies
+              readOnly: true
+        {{- end }}
+      volumes:
+        {{- include "acp.commonVolumes" . | nindent 8 }}
+        {{- if .Values.opa.sidecar }}
+        - name: opa-policies
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+        {{- end }}

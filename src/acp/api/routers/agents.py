@@ -11,6 +11,7 @@ from acp.api.routers._common import audit_admin, http_error
 from acp.api.schemas import AgentActivate, AgentCreate, AgentUpdate, AgentValidate
 from acp.core.container import AppContainer
 from acp.core.tenant import TenantContext
+from acp.governance import model_inventory
 
 router = APIRouter(prefix="/agents", tags=["agents"])
 
@@ -111,6 +112,12 @@ def activate_agent(agent_id: str, body: AgentActivate, session: Session = Depend
                    container: AppContainer = Depends(get_container)):
     cfg = container.settings
     try:
+        candidate = registry.get_agent(session, tenant.tenant_id, agent_id)
+        model_cfg = candidate.model_config or {}
+        model_inventory.check_model(
+            session, cfg, tenant.tenant_id,
+            model_cfg.get("provider", cfg.default_model_provider),
+            model_cfg.get("model", cfg.default_model))
         row = registry.activate(
             session, tenant_id=tenant.tenant_id, agent_id=agent_id, actor=tenant.principal,
             require_validation=cfg.require_agent_validation or cfg.is_production,

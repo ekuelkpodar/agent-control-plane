@@ -8,6 +8,7 @@ as warnings so the gap between a demo and a governed deployment is visible.
 from __future__ import annotations
 
 import logging
+import os
 
 from acp.core.config import DEFAULT_DEV_API_KEY, Settings
 
@@ -26,12 +27,32 @@ def findings(settings: Settings, *, component: str = "api") -> list[str]:
     if s.bootstrap_key_enabled and (s.api_key == DEFAULT_DEV_API_KEY or len(s.api_key) < 24):
         out.append("bootstrap API key is the default or shorter than 24 characters; "
                    "set a strong ACP_API_KEY or ACP_BOOTSTRAP_KEY_ENABLED=false")
-    if not s.ledger_signing_key_b64:
-        out.append("ACP_LEDGER_SIGNING_KEY_B64 is not set (audit signatures would be ephemeral)")
-    if not s.delegation_signing_key_b64:
-        out.append("ACP_DELEGATION_SIGNING_KEY_B64 is not set (delegation keys would be ephemeral)")
-    if not s.data_encryption_key_b64:
+    transit = (s.signer_backend or "local").lower() == "vault-transit"
+    if transit:
+        if not s.ledger_transit_key:
+            out.append("ACP_SIGNER_BACKEND=vault-transit but ACP_LEDGER_TRANSIT_KEY is not set")
+        if not s.delegation_transit_key:
+            out.append("ACP_SIGNER_BACKEND=vault-transit but ACP_DELEGATION_TRANSIT_KEY is not set")
+    else:
+        if not s.ledger_signing_key_b64:
+            out.append("ACP_LEDGER_SIGNING_KEY_B64 is not set (audit signatures would be ephemeral)")
+        if not s.delegation_signing_key_b64:
+            out.append("ACP_DELEGATION_SIGNING_KEY_B64 is not set (delegation keys would be ephemeral)")
+    if not (s.data_encryption_key_b64 or s.data_encryption_transit_key):
         out.append("ACP_DATA_ENCRYPTION_KEY_B64 is not set (audit evidence would be unreadable after restart)")
+    if s.fips_mode:
+        from acp.core.crypto import fips_enabled
+
+        if not fips_enabled():
+            out.append("ACP_FIPS_MODE is set but OpenSSL is not running a FIPS provider "
+                       "(see docs/deployment/fips.md)")
+    if os.environ.get("ACP_JWT_SECRET"):
+        out.append("ACP_JWT_SECRET is set but no longer used: delegation tokens are EdDSA-signed. "
+                   "Remove it and set ACP_DELEGATION_SIGNING_KEY_B64 (or a Vault transit key)")
+    if component == "api" and not (s.tls_cert_file and s.tls_key_file) \
+            and not s.tls_terminated_upstream:
+        out.append("the API listener has no TLS: set ACP_TLS_CERT_FILE and ACP_TLS_KEY_FILE, or "
+                   "ACP_TLS_TERMINATED_UPSTREAM=true when a mesh or ingress terminates TLS")
     if not s.opa_url:
         out.append("ACP_OPA_URL is not set; the built-in policy evaluator is not production authorization")
     if (s.secret_broker or "env").lower() == "env":

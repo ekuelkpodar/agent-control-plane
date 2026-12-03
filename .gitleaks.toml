@@ -1,0 +1,20 @@
+# Secret scanning configuration (CI job "secrets").
+# The default rules stay on; this only records reviewed false positives.
+title = "agent-control-plane"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Reviewed false positives"
+# The flagged "secret" is the NAME of an environment variable or Kubernetes
+# Secret key (for example a secretKeyRef, or an empty assignment followed by
+# the next variable in .env.example), never a value.
+regexes = [
+  '''^(ACP|DATABASE|REDIS|POSTGRES|VAULT|OPA)_[A-Z0-9_]+=?$''',
+]
+# A database dump produced by the 0.1 release, used to test the upgrade tool.
+# Its hashes and signatures were made with a throwaway key (bytes 0..31).
+paths = [
+  '''tests/fixtures/acp-0\.1\.sql''',
+]
