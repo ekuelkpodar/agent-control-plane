@@ -54,16 +54,32 @@ TERMINAL = {"completed", "failed", "cancelled", "denied"}
 
 # ---------------------------------------------------------------- helpers
 
-def _tenant_policy(session: Session, tenant_id: str) -> dict:
-    from acp.db.models import PolicyBundle
+def _tenant_policy(session: Session, tenant_id: str, container=None) -> dict:
+    """The enforced tenant policy. Its seal is verified on every load; a bundle
+    that fails is not used and the caller is denied (fail closed)."""
+    from acp.governance import policy_store
 
-    row = session.execute(
-        select(PolicyBundle)
-        .where(PolicyBundle.tenant_id == tenant_id)
-        .order_by(PolicyBundle.version.desc())
-        .limit(1)
-    ).scalars().first()
+    row = policy_store.active(session, getattr(container, "sealer", None), tenant_id)
     return dict(row.content) if row else {}
+
+
+def _evaluate_policy(container, session: Session, tenant_id: str, ctx: dict):
+    """Enforced decision plus the record of any shadowed policy (a candidate
+    tenant bundle and/or a second policy engine), which is never enforced."""
+    from acp.governance import policy_store
+
+    decision = container.policy_engine.evaluate(ctx)
+    shadow_row = policy_store.shadow(session, container.sealer, tenant_id)
+    shadow = policy_store.shadow_evaluate(
+        container.policy_engine, getattr(container, "shadow_policy_engine", None),
+        ctx, decision, shadow_row)
+    if shadow and shadow.get("diverges"):
+        _emit(container, session, tenant_id=tenant_id, event_type="PolicyShadowDivergence",
+              task_id=ctx.get("task_id"),
+              payload={"kind": ctx.get("kind"), "enforced": decision.decision,
+                       "shadow": {k: v.get("decision") for k, v in shadow.items()
+                                  if isinstance(v, dict)}})
+    return decision, shadow
 
 
 def _audit(container, session: Session, *, tenant_id: str, task_id: str | None = None,
@@ -339,7 +355,7 @@ def authorize_tool_call(
     agent = _agent_dict(agent_row)
     tool = _tool_dict(tool_row)
     actor = _actor(principal, agent_id)
-    tenant_policy = _tenant_policy(session, tenant_id)
+    tenant_policy = _tenant_policy(session, tenant_id, container)
     sensitive = sensitive_fields(tool.get("schema"))
     context = {"agent_version": agent["version"], "tool_version": tool["version"],
                "tool_name": tool["name"]}
@@ -451,11 +467,13 @@ def authorize_tool_call(
         "data_classification": data_classification,
         "plan_approval": plan_approval,  # None unless executing an approved plan
     }
-    decision = container.policy_engine.evaluate(policy_ctx)
+    decision, shadow = _evaluate_policy(container, session, tenant_id, policy_ctx)
     policy_ref = {"decision": decision.decision, "version_hash": decision.policy_version_hash,
                   "refs": decision.policy_refs,
                   "tenant_policy_hash": sha256_hex(repr(sorted(tenant_policy.items()))),
                   "reasons": decision.reasons}
+    if shadow:
+        policy_ref["shadow"] = shadow
     covered = bool(plan_approval and plan_approval.get("status") == "approved"
                    and tool_id in set(plan_approval.get("tool_ids") or []))
     if covered:
@@ -532,7 +550,8 @@ def authorize_tool_call(
 
     # 8. broker credential (server-side injection; never agent-visible).
     try:
-        lease = container.secret_broker.issue(tenant_id, tool_id, tool_name=tool.get("name", ""))
+        lease = container.secret_broker.issue(tenant_id, tool_id, tool_name=tool.get("name", ""),
+                                              auth=tool.get("auth") or {})
     except Exception as exc:
         record_cost(session, tenant_id=tenant_id, amount=-estimated, task_id=task_id,
                     agent_id=agent_id, tool_id=tool_id, detail={"refund_of": charge.id})
@@ -558,7 +577,9 @@ def authorize_tool_call(
             _emit(container, session, tenant_id=tenant_id, event_type="ToolFailed",
                   task_id=task_id, agent_id=agent_id,
                   payload={"tool_id": tool_id, "error": str(exc)})
-            session.flush()
+            # Durable regardless of how the caller unwinds: the failure record
+            # and the budget refund must not be lost to a rollback.
+            session.commit()
             raise
         finally:
             container.secret_broker.revoke(lease["lease_id"])
@@ -600,7 +621,7 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
     task.queued_at = None
     settings = container.settings
     actor = _actor(principal, task.agent_id)
-    tenant_policy = _tenant_policy(session, tenant_id)
+    tenant_policy = _tenant_policy(session, tenant_id, container)
 
     # Expiry sweep first: approval timeout == DENY.
     expired = approval_svc.sweep_expired(session, tenant_id)
@@ -670,7 +691,7 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
             candidates = [_agent_dict(a) for a in agent_registry.list_agents(session, tenant_id)]
             if task.agent_id:
                 candidates = [c for c in candidates if c["id"] == task.agent_id]
-            admission = container.policy_engine.evaluate({
+            admission, admission_shadow = _evaluate_policy(container, session, tenant_id, {
                 "kind": "task_admission", "tenant_id": tenant_id,
                 "agent": candidates[0] if candidates else {},
                 "goal": task.goal, "tenant_policy": tenant_policy,
@@ -680,7 +701,9 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
                    actor=actor, action="task.admission", inputs={"goal": task.goal},
                    policy={"decision": admission.decision,
                            "version_hash": admission.policy_version_hash,
-                           "reasons": admission.reasons}, result=admission.decision)
+                           "reasons": admission.reasons,
+                           **({"shadow": admission_shadow} if admission_shadow else {})},
+                   result=admission.decision)
             if admission.decision == "deny":
                 _deny_task(session, container, task, actor,
                             f"admission denied: {'; '.join(admission.reasons)}")
@@ -758,7 +781,7 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
         with tracer.start_as_current_span("acp.stage.plan_admission"):
             plan_tools = [_tool_dict(get_tool(session, tenant_id, s["tool_id"]))
                           for s in plan["steps"] if s.get("tool_id")]
-            plan_decision = container.policy_engine.evaluate({
+            plan_decision, plan_shadow = _evaluate_policy(container, session, tenant_id, {
                 "kind": "plan_admission", "tenant_id": tenant_id, "agent": chosen,
                 "tools": plan_tools, "plan": plan,
                 "cost_estimate": task.cost_estimate, "tenant_policy": tenant_policy,
@@ -779,7 +802,8 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
                    actor=actor, action="plan.admission", inputs={"plan": plan},
                    policy={"decision": plan_decision.decision,
                            "version_hash": plan_decision.policy_version_hash,
-                           "reasons": plan_decision.reasons},
+                           "reasons": plan_decision.reasons,
+                           **({"shadow": plan_shadow} if plan_shadow else {})},
                    risk={"score": risk.risk_score, "level": risk.risk_level},
                    result=plan_decision.decision)
             _audit(container, session, tenant_id=tenant_id, task_id=task.id, event_type="RiskAssessed",

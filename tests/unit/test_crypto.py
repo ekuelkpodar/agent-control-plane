@@ -3,6 +3,7 @@
 import base64
 import os
 
+import httpx
 import pytest
 
 from acp.core.config import Settings
@@ -99,7 +100,7 @@ def test_delegation_tokens_signed_through_transit(vault, session):
 def test_wrong_vault_token_fails_closed(vault):
     fake, _ = vault
     bad = VaultClient("http://vault.test", "wrong", client=fake.client)
-    with pytest.raises(Exception):
+    with pytest.raises(httpx.HTTPStatusError):
         VaultTransitSigner(bad, "acp-ledger")
 
 

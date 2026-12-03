@@ -3,7 +3,8 @@
 SecretBroker interface: issue / lease / revoke / rotate.
 - EnvSecretBroker: dev adapter. Reads from environment, holds values ONLY in
   memory under a lease, and WARNS LOUDLY that it is not production.
-- VaultSecretBroker: HashiCorp Vault KV v2 adapter (read at call time).
+- VaultSecretBroker: HashiCorp Vault: KV v2 static secrets read at call time, and
+  dynamic secrets (per-call credentials whose lease is revoked after the call).
 - NullSecretBroker: no brokered credentials.
 """
 
@@ -51,7 +52,8 @@ class EnvSecretBroker:
         base = (tool_name or tool_id).upper().replace("-", "_").replace(" ", "_")
         return f"ACP_TOOL_SECRET_{base}"
 
-    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300, tool_name: str = "") -> dict:
+    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300, tool_name: str = "",
+              auth: dict | None = None) -> dict:
         value = os.environ.get(self._env_name(tool_id, tool_name), "")
         if not value:
             log.warning("EnvSecretBroker: no secret configured for tool %r; issuing empty lease", tool_id)
@@ -87,7 +89,8 @@ class NullSecretBroker:
     """No credentials are brokered (tools authenticate some other way, e.g.
     workload identity at the tool gateway)."""
 
-    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300, tool_name: str = "") -> dict:
+    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300, tool_name: str = "",
+              auth: dict | None = None) -> dict:
         return {"lease_id": new_id(), "expires_at": time.time() + ttl_seconds, "_credential": ""}
 
     def revoke(self, lease_id: str) -> None:
@@ -98,66 +101,89 @@ class NullSecretBroker:
 
 
 class VaultSecretBroker:
-    """HashiCorp Vault broker (KV v2 over the HTTP API).
+    """HashiCorp Vault broker.
 
-    Reads ``<mount>/data/<prefix>/<tenant_id>/<tool name>`` at call time, so a
-    secret rotated in Vault is picked up on the next invocation and nothing is
-    cached in the control plane beyond the lifetime of one tool call. The
-    Vault policy for the control plane's token should grant read on
-    ``<mount>/data/<prefix>/*`` only.
+    Static secrets (default): reads KV v2 ``<mount>/data/<prefix>/<tenant_id>/
+    <tool name>`` at call time, so a secret rotated in Vault is picked up on
+    the next invocation and nothing outlives one tool call here.
 
-    A missing secret yields an empty credential (the tool needs none); any
-    other Vault error raises, which fails the tool call closed.
+    Dynamic secrets: a tool whose ``auth`` is ``{"vault": {"dynamic":
+    "database/creds/reporting"}}`` gets a credential Vault mints for that one
+    call (database, cloud IAM, PKI ... any engine that answers a read with a
+    lease). The lease is revoked in Vault as soon as the call returns, so the
+    credential stops working even if the tool leaked it. The path must start
+    with one of ``dynamic_paths``: registering a tool must not let its author
+    read arbitrary Vault paths with the control plane's token.
 
-    Not implemented here: Vault dynamic secret engines (database, cloud IAM)
-    and Kubernetes/SPIFFE auth. Supply the token via ACP_VAULT_TOKEN or
-    ACP_VAULT_TOKEN_FILE (e.g. a Vault Agent sink).
+    A missing static secret yields an empty credential (the tool needs none);
+    any other Vault error raises, which fails the tool call closed.
     """
 
     def __init__(self, addr: str, token: str | None = None, token_file: str | None = None,
-                 mount: str = "secret", prefix: str = "acp/tools", client=None):
-        import httpx
+                 mount: str = "secret", prefix: str = "acp/tools", client=None,
+                 dynamic_paths: str = "", vault=None):
+        from acp.core.crypto import VaultClient
 
-        if not addr:
-            raise ValueError("Vault broker requires ACP_VAULT_ADDR")
-        if not (token or token_file):
-            raise ValueError("Vault broker requires ACP_VAULT_TOKEN or ACP_VAULT_TOKEN_FILE")
-        self._addr = addr.rstrip("/")
-        self._token = token
-        self._token_file = token_file
+        self._vault = vault or VaultClient(addr, token, token_file, client=client)
         self._mount = mount.strip("/")
         self._prefix = prefix.strip("/")
-        self._client = client or httpx.Client(timeout=5.0)
+        self._dynamic_paths = tuple(p.strip().lstrip("/") for p in dynamic_paths.split(",")
+                                    if p.strip())
         self._leases: dict[str, Lease] = {}
+        self._vault_leases: dict[str, str] = {}  # our lease id -> Vault lease id
 
-    def _current_token(self) -> str:
-        if self._token_file:
-            with open(self._token_file, encoding="utf-8") as fh:
-                return fh.read().strip()
-        return self._token or ""
+    def _dynamic(self, path: str, ttl_seconds: int) -> tuple[str, dict, str]:
+        path = path.strip("/")
+        if ".." in path or not any(path.startswith(p) for p in self._dynamic_paths):
+            raise PermissionError(
+                f"Vault path {path!r} is not within ACP_VAULT_DYNAMIC_PATHS; refusing")
+        body = self._vault.read(path)
+        data = body.get("data") or {}
+        value = str(data.get("password") or data.get("token") or data.get("secret_key")
+                    or data.get("credential") or "")
+        return value, data, body.get("lease_id") or ""
 
-    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300, tool_name: str = "") -> dict:
-        name = (tool_name or tool_id).replace("/", "_")
-        url = f"{self._addr}/v1/{self._mount}/data/{self._prefix}/{tenant_id}/{name}"
-        resp = self._client.get(url, headers={"X-Vault-Token": self._current_token()})
-        if resp.status_code == 404:
-            value = ""
+    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300, tool_name: str = "",
+              auth: dict | None = None) -> dict:
+        dynamic = ((auth or {}).get("vault") or {}).get("dynamic")
+        data: dict = {}
+        vault_lease = ""
+        if dynamic:
+            value, data, vault_lease = self._dynamic(str(dynamic), ttl_seconds)
         else:
-            resp.raise_for_status()
-            data = (resp.json().get("data") or {}).get("data") or {}
-            value = str(data.get("credential") or data.get("value") or "")
+            name = (tool_name or tool_id).replace("/", "_")
+            resp = self._vault.request(
+                "GET", f"{self._mount}/data/{self._prefix}/{tenant_id}/{name}")
+            if resp.status_code == 404:
+                value = ""
+            else:
+                resp.raise_for_status()
+                data = (resp.json().get("data") or {}).get("data") or {}
+                value = str(data.get("credential") or data.get("value") or "")
         lease = Lease(lease_id=new_id(), tenant_id=tenant_id, tool_id=tool_id,
                       issued_at=time.time(), expires_at=time.time() + ttl_seconds,
                       _credential=value)
         self._leases[lease.lease_id] = lease
-        return {"lease_id": lease.lease_id, "expires_at": lease.expires_at, "_credential": value}
+        if vault_lease:
+            self._vault_leases[lease.lease_id] = vault_lease
+        return {"lease_id": lease.lease_id, "expires_at": lease.expires_at,
+                "_credential": value, "_credential_data": data, "dynamic": bool(dynamic)}
 
     def revoke(self, lease_id: str) -> None:
         self._leases.pop(lease_id, None)
+        vault_lease = self._vault_leases.pop(lease_id, None)
+        if vault_lease:
+            try:
+                resp = self._vault.request("PUT", "sys/leases/revoke", {"lease_id": vault_lease})
+                resp.raise_for_status()
+            except Exception as exc:
+                # The credential still expires at its Vault TTL; say so loudly.
+                log.error("could not revoke Vault lease %s (it will expire at its TTL): %s",
+                          vault_lease, exc)
 
     def rotate(self, tool_id: str) -> None:
         for lease_id in [k for k, v in self._leases.items() if v.tool_id == tool_id]:
-            self._leases.pop(lease_id, None)
+            self.revoke(lease_id)
 
     def lease_valid(self, lease_id: str) -> bool:
         lease = self._leases.get(lease_id)
@@ -167,9 +193,12 @@ class VaultSecretBroker:
 def build_secret_broker(settings):
     kind = (settings.secret_broker or "env").lower()
     if kind == "vault":
-        return VaultSecretBroker(settings.vault_addr, settings.vault_token,
-                                 settings.vault_token_file, settings.vault_kv_mount,
-                                 settings.vault_path_prefix)
+        from acp.core.crypto import build_vault_client
+
+        return VaultSecretBroker(settings.vault_addr, mount=settings.vault_kv_mount,
+                                 prefix=settings.vault_path_prefix,
+                                 dynamic_paths=settings.vault_dynamic_paths,
+                                 vault=build_vault_client(settings))
     if kind == "none":
         return NullSecretBroker()
     if kind == "env":

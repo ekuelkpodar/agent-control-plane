@@ -88,13 +88,18 @@ def verify_chain(
     keyring: KeyRing,
     heads: dict[str, dict[str, Any]] | None = None,
     checkpoints: Iterable[dict[str, Any]] = (),
+    tsa=None,
+    require_timestamps: bool = False,
 ) -> dict[str, Any]:
     """Pure verification over exported entries (oldest first). Used by the
     service and by the offline ``acp-audit-verify`` tool.
 
     heads: {tenant_id: {entry_count, head_hash, signature, key_id}}; when given,
     every tenant in it must end exactly at its head.
-    checkpoints: [{tenant_id, entry_count, head_hash, signature, key_id}].
+    checkpoints: [{tenant_id, entry_count, head_hash, signature, key_id[, tsa_token]}].
+    tsa: a ``TimestampAuthority``; when given, every checkpoint carrying an
+    RFC 3161 token has it verified. ``require_timestamps`` additionally fails
+    checkpoints that carry none.
     """
     checked = 0
     last: dict[str, dict[str, Any]] = {}
@@ -131,12 +136,26 @@ def verify_chain(
         if heads is not None and t not in heads:
             return _break(checked, last[t], "chain head missing for tenant", t)
 
+    timestamped = 0
+    latest_trusted_time: dict[str, str] = {}
     for cp in checkpoints:
         t = cp["tenant_id"]
         if not keyring.verify(cp["key_id"],
                               head_message(t, cp["entry_count"], cp["head_hash"]),
                               cp["signature"]):
             return _break(checked, None, "checkpoint signature invalid", t)
+        token = cp.get("tsa_token")
+        if token and tsa is not None:
+            from acp.governance.timestamp import TimestampError
+
+            try:
+                info = tsa.verify(token, checkpoint_message(cp))
+            except TimestampError as exc:
+                return _break(checked, None, f"checkpoint time-stamp invalid: {exc}", t)
+            timestamped += 1
+            latest_trusted_time[t] = max(latest_trusted_time.get(t, ""), info["gen_time"])
+        elif require_timestamps:
+            return _break(checked, None, "checkpoint carries no verifiable trusted time-stamp", t)
         if cp["entry_count"] == 0:
             continue
         if at_seq.get((t, cp["entry_count"])) != cp["head_hash"]:
@@ -144,12 +163,21 @@ def verify_chain(
                 checked, None,
                 f"checkpoint mismatch: entry {cp['entry_count']} is missing or differs "
                 f"from the published checkpoint (ledger rewritten or rolled back)", t)
-    return {"ok": True, "checked": checked, "first_break": None}
+    return {"ok": True, "checked": checked, "first_break": None,
+            "timestamped_checkpoints": timestamped, "latest_trusted_time": latest_trusted_time}
+
+
+def checkpoint_message(cp: dict[str, Any]) -> bytes:
+    """What a TSA time-stamps: the checkpoint's signed head and its signature,
+    so the token vouches for this exact signed statement."""
+    return (head_message(cp["tenant_id"], cp["entry_count"], cp["head_hash"])
+            + b"|" + cp["signature"].encode())
 
 
 class AuditLedger:
     def __init__(self, signer: Signer | None = None, keyring: KeyRing | None = None,
-                 cipher: EnvelopeCipher | None = None):
+                 cipher: EnvelopeCipher | None = None, tsa=None):
+        self.tsa = tsa  # TimestampAuthority | None
         self._signer = signer or Ed25519Signer(None, purpose="Audit ledger")
         retired = list((keyring.public_keys().values()) if keyring else [])
         self.keyring = KeyRing([*self._signer.verify_keys_b64(), *retired])
@@ -301,6 +329,16 @@ class AuditLedger:
         if latest is not None and latest.entry_count >= cp["entry_count"]:
             return None
         sinks: list[str] = []
+        if self.tsa is not None and self.tsa.url:
+            # Trusted time from outside the service. A TSA outage must not
+            # stop checkpointing: publish without, and say so loudly.
+            try:
+                stamp = self.tsa.stamp(checkpoint_message(cp))
+                cp.update(tsa_token=stamp["token"], tsa_time=stamp["gen_time"],
+                          tsa_url=self.tsa.url)
+            except Exception as exc:
+                log.error("RFC 3161 time-stamp failed for tenant %s (checkpoint published "
+                          "without trusted time): %s", tenant_id, exc)
         line = canonical_json(cp)
         if directory:
             os.makedirs(directory, exist_ok=True)
@@ -319,7 +357,7 @@ class AuditLedger:
         session.add(AuditCheckpoint(
             id=new_id(), tenant_id=tenant_id, entry_count=cp["entry_count"],
             head_hash=cp["head_hash"], signature=cp["signature"], key_id=cp["key_id"],
-            sinks=sinks))
+            sinks=sinks, tsa_token=cp.get("tsa_token"), tsa_url=cp.get("tsa_url")))
         session.flush()
         return {**cp, "sinks": sinks}
 
@@ -348,12 +386,14 @@ class AuditLedger:
                                "signature": h.signature, "key_id": h.key_id}
                  for h in session.execute(hq).scalars()}
         checkpoints = [{"tenant_id": c.tenant_id, "entry_count": c.entry_count,
-                        "head_hash": c.head_hash, "signature": c.signature, "key_id": c.key_id}
+                        "head_hash": c.head_hash, "signature": c.signature, "key_id": c.key_id,
+                        "tsa_token": c.tsa_token}
                        for c in session.execute(cq).scalars()]
         if checkpoint_dir:
             for t in ([tenant_id] if tenant_id else list(heads)):
                 checkpoints.extend(self.read_checkpoint_file(checkpoint_dir, t))
         entries = (entry_to_dict(r) for r in session.execute(q).scalars().yield_per(1000))
-        out = verify_chain(entries, self.keyring, heads=heads, checkpoints=checkpoints)
+        out = verify_chain(entries, self.keyring, heads=heads, checkpoints=checkpoints,
+                           tsa=self.tsa)
         out["checkpoints_checked"] = len(checkpoints)
         return out

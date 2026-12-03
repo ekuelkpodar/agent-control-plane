@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     # --- Integrations ---
     opa_url: str | None = Field(default=None, validation_alias=_env("opa_url", "OPA_URL"))
     opa_token: str | None = Field(default=None)  # bearer token for OPA's REST API
+    # A second OPA holding a candidate policy: evaluated on every decision,
+    # recorded next to the enforced one, never enforced.
+    opa_shadow_url: str | None = Field(default=None)
+    # TLS to OPA: CA bundle, and a client certificate for mutual TLS.
+    opa_ca_file: str | None = Field(default=None)
+    opa_client_cert_file: str | None = Field(default=None)
+    opa_client_key_file: str | None = Field(default=None)
     redis_url: str | None = Field(default=None, validation_alias=_env("redis_url", "REDIS_URL"))
     otlp_endpoint: str | None = Field(
         default=None, validation_alias=_env("otlp_endpoint", "OTEL_EXPORTER_OTLP_ENDPOINT"))
@@ -72,6 +79,9 @@ class Settings(BaseSettings):
     vault_kv_mount: str = Field(default="secret")
     vault_path_prefix: str = Field(default="acp/tools")
     vault_namespace: str | None = Field(default=None)
+    # Path prefixes tools may request dynamic credentials from, comma separated,
+    # e.g. "database/creds/,aws/creds/". Empty: dynamic secrets are disabled.
+    vault_dynamic_paths: str = Field(default="")
     # TLS to Vault: CA bundle, and a client certificate for mutual TLS.
     vault_ca_file: str | None = Field(default=None)
     vault_client_cert_file: str | None = Field(default=None)
@@ -88,6 +98,20 @@ class Settings(BaseSettings):
     data_encryption_transit_key: str | None = Field(default=None)
     # Refuse to start unless OpenSSL runs a FIPS provider; no non-FIPS primitives.
     fips_mode: bool = Field(default=False)
+
+    # --- Tool runtime ---
+    # Hosts HTTP tools may call, comma separated ("*.example.com" allowed). A
+    # tool must also list the host itself; empty = each tool's own list governs.
+    tool_egress_allowed_hosts: str = Field(default="")
+    tool_egress_allow_private: bool = Field(default=False)  # RFC 1918 / loopback targets
+    tool_http_timeout_seconds: float = Field(default=15.0)
+    tool_http_max_response_bytes: int = Field(default=1_048_576)
+    # Limits for tools run in the subprocess sandbox.
+    tool_sandbox_timeout_seconds: float = Field(default=20.0)
+    tool_sandbox_memory_mb: int = Field(default=512)
+    tool_sandbox_cpu_seconds: int = Field(default=10)
+    # Import prefixes sandboxed tools may load their entry point from.
+    tool_sandbox_allowed_modules: str = Field(default="")
 
     # --- Governance knobs ---
     approval_ttl_seconds: int = Field(default=900)  # approval expiry; timeout == DENY
@@ -128,6 +152,10 @@ class Settings(BaseSettings):
     audit_checkpoint_dir: str | None = Field(default=None)  # mount WORM / object-lock storage here
     audit_checkpoint_webhook_url: str | None = Field(default=None)  # e.g. SIEM HTTP collector
     audit_checkpoint_interval_seconds: int = Field(default=300)
+    # RFC 3161 Time-Stamping Authority for checkpoints, and the PEM bundle of
+    # TSA certificates (or their issuing CA) that are trusted.
+    tsa_url: str | None = Field(default=None)
+    tsa_cert_file: str | None = Field(default=None)
     event_retention_days: int = Field(default=0)  # 0 = keep
     # If the ledger cannot be written on a denial path, the record is spooled
     # here and replayed into the ledger once it is writable again.

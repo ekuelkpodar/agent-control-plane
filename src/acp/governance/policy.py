@@ -258,13 +258,35 @@ class OPAEngine:
         )
 
 
+def _opa_client(settings, timeout: float = 2.0) -> httpx.Client:
+    """HTTP client for OPA: bearer token, private CA, and mutual TLS if configured."""
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    token = getattr(settings, "opa_token", None)
+    if token:
+        kwargs["headers"] = {"Authorization": f"Bearer {token}"}
+    if getattr(settings, "opa_ca_file", None):
+        kwargs["verify"] = settings.opa_ca_file
+    cert = getattr(settings, "opa_client_cert_file", None)
+    if cert:
+        key = getattr(settings, "opa_client_key_file", None)
+        kwargs["cert"] = (cert, key) if key else cert
+    return httpx.Client(**kwargs)
+
+
 def build_policy_engine(settings) -> MinimalRuleEngine | OPAEngine:
     minimal = MinimalRuleEngine(settings)
     if settings.opa_url:
         log.info("Policy engine: OPA at %s (unreachable => deny)", settings.opa_url)
-        return OPAEngine(settings.opa_url, token=getattr(settings, "opa_token", None))
+        return OPAEngine(settings.opa_url, client=_opa_client(settings))
     log.warning(
         "Policy engine: MinimalRuleEngine (MVP default, NON-PRODUCTION). "
         "Set ACP_OPA_URL to use OPA/Rego; ACP_ENVIRONMENT=production requires it."
     )
     return minimal
+
+
+def build_shadow_policy_engine(settings) -> OPAEngine | None:
+    if not getattr(settings, "opa_shadow_url", None):
+        return None
+    log.info("Shadow policy engine: OPA at %s (evaluated, never enforced)", settings.opa_shadow_url)
+    return OPAEngine(settings.opa_shadow_url, client=_opa_client(settings))

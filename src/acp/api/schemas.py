@@ -102,6 +102,7 @@ class ApiKeyCreate(BaseModel):
 class PolicyPut(BaseModel):
     name: str = "tenant-policy"
     content: dict[str, Any]
+    mode: str = "active"  # active | shadow (evaluated, never enforced)
 
 
 class KillSwitch(BaseModel):
