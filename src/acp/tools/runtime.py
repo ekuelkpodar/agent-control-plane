@@ -24,12 +24,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import ipaddress
 import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -160,8 +162,16 @@ class HttpToolExecutor(ToolExecutor):
 
 
 _RUNNER = r"""
-import importlib, json, sys
+import importlib, json, resource, sys
 req = json.load(sys.stdin)
+# Limits are applied here, in the child, before any tool code is imported.
+# (A preexec_fn in the parent can deadlock a multi-threaded server.)
+lim = req["limits"]
+resource.setrlimit(resource.RLIMIT_CPU, (lim["cpu"], lim["cpu"]))
+resource.setrlimit(resource.RLIMIT_AS, (lim["mem"], lim["mem"]))
+resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024,) * 2)
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 sys.path[:0] = req["path"]
 module, _, name = req["entrypoint"].partition(":")
 fn = getattr(importlib.import_module(module), name)
@@ -212,37 +222,34 @@ class SandboxedToolExecutor(ToolExecutor):
         mem = int(spec.get("memory_mb") or s.tool_sandbox_memory_mb) * 1024 * 1024
         timeout = float(spec.get("timeout_seconds") or s.tool_sandbox_timeout_seconds)
 
-        def limits():  # runs in the child, before exec
-            import resource
-
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-            resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
-            resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024,) * 2)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-            os.setsid()
-
         workdir = tempfile.mkdtemp(prefix="acp-tool-")
         # The child inherits nothing: no service secrets, keys or database URL.
         env = {"PATH": "/usr/bin:/bin", "HOME": workdir, "TMPDIR": workdir,
                "PYTHONDONTWRITEBYTECODE": "1"}
         request = json.dumps({"entrypoint": entrypoint, "args": args, "credential": credential,
-                              "path": [p for p in sys.path if p]})
+                              "path": [p for p in sys.path if p],
+                              "limits": {"cpu": cpu, "mem": mem}})
+        # Its own session, so a timeout kills the tool and anything it started.
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, cwd=workdir, env=env,
+                                start_new_session=True)
         try:
-            proc = subprocess.run(cmd, input=request.encode(), capture_output=True, cwd=workdir,
-                                  env=env, timeout=timeout, preexec_fn=limits)  # noqa: PLW1509
+            stdout, stderr = proc.communicate(request.encode(), timeout=timeout)
         except subprocess.TimeoutExpired as exc:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
             raise RuntimeError(f"sandboxed tool exceeded {timeout:.0f}s and was killed") from exc
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
         if proc.returncode != 0:
-            tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+            tail = stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
             raise RuntimeError(f"sandboxed tool failed (exit {proc.returncode}): {tail[0][:300]}")
         marker = b"\n__ACP_RESULT__"
-        idx = proc.stdout.rfind(marker)
+        idx = stdout.rfind(marker)
         if idx < 0:
             raise RuntimeError("sandboxed tool produced no result")
-        out = json.loads(proc.stdout[idx + len(marker):])
+        out = json.loads(stdout[idx + len(marker):])
         return out if isinstance(out, dict) else {"ok": True, "result": out}
 
 

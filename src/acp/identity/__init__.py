@@ -31,11 +31,14 @@ from acp.core.config import Settings
 from acp.core.tenant import TenantContext
 from acp.core.utils import sha256_hex, utcnow
 from acp.db.models import ApiKey
-from acp.governance.permissions import ROLE_RANK, ROLES
+from acp.governance.permissions import ROLE_RANK, ROLES, SSO_ROLES
 
 log = logging.getLogger(__name__)
 
 KEY_PREFIX = "acp_"
+
+
+SAML_SESSION_ISSUER = "sso:saml"
 
 
 class AuthError(Exception):
@@ -80,8 +83,68 @@ def _authenticate_api_key(session: Session, credential: str) -> TenantContext:
         raise AuthError(401, "unauthorized: API key revoked")
     if row.expires_at is not None and row.expires_at <= utcnow():
         raise AuthError(401, "unauthorized: API key expired")
+    # A key minted by the SAML endpoint is an SSO session, not a service credential.
+    method = "saml" if row.created_by == SAML_SESSION_ISSUER else "api_key"
     return TenantContext(tenant_id=row.tenant_id, principal=row.principal,
-                         api_key_id=row.id, role=row.role, auth_method="api_key")
+                         api_key_id=row.id, role=row.role, auth_method=method)
+
+
+# ---------------------------------------------------------------- SSO helpers
+
+def parse_role_map(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in (text or "").split(","):
+        if "=" in part:
+            group, _, role = part.partition("=")
+            out[group.strip()] = role.strip()
+    return out
+
+
+def strongest_role(names, role_map: dict[str, str]) -> str | None:
+    """Map IdP group or role names to the strongest control-plane role they grant."""
+    valid = [r for r in (role_map.get(n, n) for n in names) if r in SSO_ROLES]
+    return max(valid, key=lambda r: ROLE_RANK[r]) if valid else None
+
+
+def provisioned_user(session: Session, tenant_id: str, principal: str):
+    """The SCIM record for an SSO principal (matched on userName or externalId)."""
+    from sqlalchemy import or_
+
+    from acp.db.models import ScimUser
+
+    return session.execute(select(ScimUser).where(
+        ScimUser.tenant_id == tenant_id,
+        or_(ScimUser.user_name == principal, ScimUser.external_id == principal))).scalars().first()
+
+
+def scim_roles(session: Session, settings: Settings, tenant_id: str, user_id: str) -> list[str]:
+    """Roles granted through the SCIM groups a user belongs to."""
+    from acp.db.models import ScimGroup
+
+    role_map = parse_role_map(settings.scim_group_role_map)
+    if not role_map:
+        return []
+    groups = session.execute(select(ScimGroup).where(ScimGroup.tenant_id == tenant_id)).scalars()
+    return [role_map[g.display_name] for g in groups
+            if user_id in (g.members or []) and g.display_name in role_map]
+
+
+def require_provisioned(session_factory, settings: Settings, ctx: TenantContext) -> TenantContext:
+    """With SCIM enforced, an SSO principal must be provisioned and active.
+    Deprovisioning in the IdP therefore ends access here without waiting for
+    tokens to expire."""
+    if not settings.scim_enforced:
+        return ctx
+    from acp.db import bind_tenant
+
+    with session_factory() as session:
+        bind_tenant(session, ctx.tenant_id)
+        user = provisioned_user(session, ctx.tenant_id, ctx.principal)
+        if user is None:
+            raise AuthError(403, "user is not provisioned (SCIM)")
+        if not user.active:
+            raise AuthError(403, "user is deactivated (SCIM)")
+    return ctx
 
 
 # ---------------------------------------------------------------- OIDC
@@ -96,11 +159,7 @@ class OIDCVerifier:
             self._static = jwt.PyJWKSet.from_dict(json.loads(settings.oidc_jwks_json))
         elif settings.oidc_jwks_url:
             self._client = jwt.PyJWKClient(settings.oidc_jwks_url, cache_keys=True, lifespan=300)
-        self._role_map: dict[str, str] = {}
-        for part in settings.oidc_role_map.split(","):
-            if "=" in part:
-                group, _, role = part.partition("=")
-                self._role_map[group.strip()] = role.strip()
+        self._role_map = parse_role_map(settings.oidc_role_map)
 
     @property
     def enabled(self) -> bool:
@@ -132,11 +191,9 @@ class OIDCVerifier:
         raw = claims.get(s.oidc_roles_claim) or []
         if isinstance(raw, str):
             raw = raw.split()
-        mapped = [self._role_map.get(r, r) for r in raw]
-        valid = [r for r in mapped if r in ROLES]
-        if not valid:
+        role = strongest_role(raw, self._role_map)
+        if role is None:
             raise AuthError(403, "token carries no role recognised by the control plane")
-        role = max(valid, key=lambda r: ROLE_RANK[r])
         return TenantContext(tenant_id=str(tenant), principal=str(principal),
                              role=role, auth_method="oidc")
 
@@ -247,9 +304,11 @@ class Authenticator:
                     ApiKey.__table__.update().where(ApiKey.id == ctx.api_key_id)
                     .values(last_used_at=utcnow()))
                 session.commit()
+            if ctx.auth_method == "saml":
+                require_provisioned(self._session_factory, s, ctx)
             return ctx
         if self._oidc.enabled and credential.count(".") == 2:
-            return self._oidc.verify(credential)
+            return require_provisioned(self._session_factory, s, self._oidc.verify(credential))
         if s.bootstrap_key_enabled and hmac.compare_digest(
                 credential.encode(), s.api_key.encode()):
             if s.require_tenant_header and not tenant_header:

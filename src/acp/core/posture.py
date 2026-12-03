@@ -49,6 +49,10 @@ def findings(settings: Settings, *, component: str = "api") -> list[str]:
     if os.environ.get("ACP_JWT_SECRET"):
         out.append("ACP_JWT_SECRET is set but no longer used: delegation tokens are EdDSA-signed. "
                    "Remove it and set ACP_DELEGATION_SIGNING_KEY_B64 (or a Vault transit key)")
+    if component == "api" and not (s.tls_cert_file and s.tls_key_file) \
+            and not s.tls_terminated_upstream:
+        out.append("the API listener has no TLS: set ACP_TLS_CERT_FILE and ACP_TLS_KEY_FILE, or "
+                   "ACP_TLS_TERMINATED_UPSTREAM=true when a mesh or ingress terminates TLS")
     if not s.opa_url:
         out.append("ACP_OPA_URL is not set; the built-in policy evaluator is not production authorization")
     if (s.secret_broker or "env").lower() == "env":

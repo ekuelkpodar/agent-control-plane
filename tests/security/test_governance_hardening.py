@@ -289,7 +289,7 @@ def _prod(**kw):
     base = dict(environment="production", database_url="postgresql+psycopg://u:p@db/acp",
                 api_key="x" * 40, ledger_signing_key_b64="a", delegation_signing_key_b64="b",
                 data_encryption_key_b64="c", opa_url="http://opa:8181", secret_broker="vault",
-                audit_checkpoint_dir="/worm")
+                audit_checkpoint_dir="/worm", tls_terminated_upstream=True)
     return Settings(**{**base, **kw})
 
 
@@ -308,6 +308,7 @@ def test_production_refuses_development_defaults():
         ({"opa_url": None}, "OPA"),
         ({"secret_broker": "env"}, "SECRET_BROKER"),
         ({"audit_checkpoint_dir": None}, "checkpoint"),
+        ({"tls_terminated_upstream": False}, "no TLS"),
     ]:
         found = posture.findings(_prod(**override))
         assert len(found) == 1 and needle in found[0], override

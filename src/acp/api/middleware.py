@@ -16,7 +16,9 @@ from acp.identity import Authenticator, AuthError, FailureThrottle
 from acp.observability import correlation_ctx, new_correlation_id
 
 PUBLIC_PATHS = {"/health", "/api/v1/health", "/openapi.json", "/docs", "/redoc",
-                "/.well-known/jwks.json"}
+                "/.well-known/jwks.json", "/sso/saml/metadata"}
+# Authenticated by a signed SAML assertion rather than a bearer credential.
+SSO_LOGIN_PATHS = {"/sso/saml/acs"}
 
 
 class CorrelationMiddleware(BaseHTTPMiddleware):
@@ -77,6 +79,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if self._throttle.blocked(client):
             return JSONResponse({"detail": "too many failed authentication attempts"},
                                 status_code=429, headers={"Retry-After": "60"})
+        if path in SSO_LOGIN_PATHS:
+            response = await call_next(request)
+            if response.status_code == 401:
+                self._throttle.record(client)
+            return response
         try:
             ctx = self._auth.authenticate(request.headers.get("Authorization", ""),
                                           request.headers.get("X-Tenant-ID", ""))

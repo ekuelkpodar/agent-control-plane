@@ -23,6 +23,8 @@ from acp.api.routers import (
     cost,
     evaluations,
     models,
+    scim,
+    sso,
     tasks,
     tools,
 )
@@ -57,12 +59,13 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     )
     app.state.container = container
 
+    app.state.residency = ResidencyGate(cfg.region, container.session_factory)
     app.add_middleware(CorrelationMiddleware)
     app.add_middleware(AuthMiddleware,
                        authenticator=Authenticator(cfg, container.session_factory),
                        max_failures_per_minute=cfg.auth_max_failures_per_minute,
                        throttle=build_throttle(cfg, container.session_factory),
-                       residency=ResidencyGate(cfg.region, container.session_factory))
+                       residency=app.state.residency)
 
     # ---- error mapping (fail-closed semantics preserved over HTTP) ----
     @app.exception_handler(NotFound)
@@ -118,6 +121,8 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.include_router(evaluations.router, prefix="/api/v1")
     app.include_router(admin.router, prefix="/api/v1")
     app.include_router(models.router, prefix="/api/v1")
+    app.include_router(scim.router)
+    app.include_router(sso.router)
 
     @app.get("/.well-known/jwks.json", include_in_schema=False)
     def _jwks():
@@ -152,11 +157,41 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 app = create_app()
 
 
+def tls_options(cfg) -> dict:
+    """uvicorn TLS arguments from settings. With a client CA configured the
+    listener verifies client certificates; with tls_require_client_cert it
+    refuses connections that present none (mutual TLS)."""
+    import ssl
+
+    if not (cfg.tls_cert_file and cfg.tls_key_file):
+        if cfg.tls_require_client_cert or cfg.tls_client_ca_file:
+            raise RuntimeError("client certificate verification needs ACP_TLS_CERT_FILE "
+                               "and ACP_TLS_KEY_FILE")
+        return {}
+    opts: dict = {"ssl_certfile": cfg.tls_cert_file, "ssl_keyfile": cfg.tls_key_file,
+                  "ssl_version": ssl.PROTOCOL_TLS_SERVER,
+                  # TLS 1.2+ AEAD suites with forward secrecy (TLS 1.3 suites are always on).
+                  "ssl_ciphers": "ECDHE+AESGCM:ECDHE+CHACHA20"}
+    if cfg.tls_require_client_cert and not cfg.tls_client_ca_file:
+        raise RuntimeError("ACP_TLS_REQUIRE_CLIENT_CERT needs ACP_TLS_CLIENT_CA_FILE")
+    if cfg.tls_client_ca_file:
+        opts["ssl_ca_certs"] = cfg.tls_client_ca_file
+        opts["ssl_cert_reqs"] = (ssl.CERT_REQUIRED if cfg.tls_require_client_cert
+                                 else ssl.CERT_OPTIONAL)
+    return opts
+
+
 def main() -> None:
     import os
 
     import uvicorn
 
+    from acp.core.config import settings as cfg
+
     # Loopback unless told otherwise; containers set ACP_HOST=0.0.0.0 explicitly.
     uvicorn.run("acp.api.app:app", host=os.environ.get("ACP_HOST", "127.0.0.1"),
-                port=int(os.environ.get("ACP_PORT", "8000")))
+                port=int(os.environ.get("ACP_PORT", "8000")), **tls_options(cfg))
+
+
+if __name__ == "__main__":
+    main()

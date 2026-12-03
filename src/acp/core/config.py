@@ -180,6 +180,31 @@ class Settings(BaseSettings):
     redaction_extra_patterns: str = Field(default="")  # "email,phone"
     redaction_detector: str = Field(default="")  # "package.module:function"
 
+    # --- Transport security for the API listener (mTLS between components) ---
+    tls_cert_file: str = Field(default="")
+    tls_key_file: str = Field(default="")
+    tls_client_ca_file: str = Field(default="")  # verify client certificates against this CA
+    tls_require_client_cert: bool = Field(default=False)
+    # True when a mesh or ingress terminates TLS in front of the API.
+    tls_terminated_upstream: bool = Field(default=False)
+
+    # --- SCIM 2.0 provisioning ---
+    # When enforced, SSO (OIDC and SAML) users must be provisioned and active.
+    scim_enforced: bool = Field(default=False)
+    scim_group_role_map: str = Field(default="")  # "IdP Group=role,Other=role"
+
+    # --- SAML 2.0 service provider (IdP-initiated Web SSO, signed assertions) ---
+    saml_idp_entity_id: str = Field(default="")
+    saml_idp_cert_file: str = Field(default="")  # PEM, one or more pinned signing certificates
+    saml_sp_entity_id: str = Field(default="")
+    saml_acs_url: str = Field(default="")
+    saml_tenant_attribute: str = Field(default="tenant")
+    saml_roles_attribute: str = Field(default="roles")
+    saml_role_map: str = Field(default="")
+    saml_default_tenant: str = Field(default="")
+    saml_session_minutes: int = Field(default=60)
+    saml_clock_skew_seconds: int = Field(default=60)
+
     # --- Models (mock by default) ---
     default_model_provider: str = Field(default="mock")
     default_model: str = Field(default="mock-llm-1")

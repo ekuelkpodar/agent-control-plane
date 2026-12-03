@@ -67,7 +67,7 @@ def test_every_api_route_declares_a_permission(app_client):
     public = {"/api/v1/health"}
     unguarded = []
     for route in app.routes:
-        if not isinstance(route, APIRoute) or not route.path.startswith("/api/v1"):
+        if not isinstance(route, APIRoute) or not route.path.startswith(("/api/v1", "/scim/")):
             continue
         if route.path in public:
             continue
