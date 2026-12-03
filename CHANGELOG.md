@@ -25,7 +25,8 @@ still not covered.
 ### Added
 - Key custody: Vault Transit signer and key wrapper; ECDSA P-256 as an
   alternative to Ed25519; AES-256-GCM envelope encryption.
-- RFC 3161 trusted timestamps on audit checkpoints, verified offline.
+- RFC 3161 trusted timestamps on audit checkpoints, verified offline, with
+  optional CRL checking of the authority's certificate.
 - Sealed tenant policy bundles; shadow bundles and a shadow OPA with a
   divergence report.
 - Approval delegation and escalation; step approvals bound to the action hash.

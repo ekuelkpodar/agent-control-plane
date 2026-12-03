@@ -497,7 +497,7 @@ Section 9 is kept as written for v0.2.0. This section supersedes 9.3 and 9.4.
 | Audit write failure only logged | The record is spooled to disk and replayed into the ledger by the worker. The denial stands either way. |
 | 0.1 data must be recreated | `acp-admin upgrade-from-0.1` migrates a 0.1 database in place and archives the old ledger for `verify-legacy-archive`; tested against a database produced by the 0.1 code. |
 | `ACP_JWT_SECRET`, `decided_by` | The behaviour is intentional: a shared symmetric secret and a caller-named approver were the defects. For compatibility the API accepts a `decided_by` field from 0.1 clients and ignores it (the decision is attributed to the caller), and the posture report warns when `ACP_JWT_SECRET` is still set. |
-| RFC 3161 timestamps | Done, with a pinned authority certificate. No revocation checking. |
+| RFC 3161 timestamps | Done, with a pinned authority certificate and revocation checking against operator-supplied CRLs (no OCSP, no automatic download). |
 | Signed policy bundles, shadow evaluation | Done. |
 | Approval escalation and delegation | Done. |
 | Dynamic Vault secrets | Done, restricted to configured path prefixes. |
@@ -520,8 +520,8 @@ Section 9 is kept as written for v0.2.0. This section supersedes 9.3 and 9.4.
 - Still not implemented: SPIFFE workload identity (the HTTP server used does
   not expose the client certificate to the application, so a certificate
   cannot yet be mapped to a principal), a cloud-KMS adapter other than through
-  Vault, SAML single logout and encrypted assertions, revocation checking of
-  the timestamp authority's certificate, and monitoring of output quality.
+  Vault, SAML single logout and encrypted assertions, OCSP for the timestamp
+  authority's certificate, and monitoring of output quality.
 
 ### 10.3 Verification limits
 

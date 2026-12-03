@@ -48,6 +48,7 @@ class OpenSSLTsa:
         self.dir = directory
         ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.ca = _cert("Test TSA Root", ca_key, "Test TSA Root", ca_key, ca=True)
+        self.ca_key = ca_key
         tsa_key = (rsa.generate_private_key(public_exponent=65537, key_size=2048)
                    if key_type == "rsa" else ec.generate_private_key(ec.SECP256R1()))
         self.cert = _cert("Test TSA", tsa_key, "Test TSA Root", ca_key, eku=eku)
@@ -250,3 +251,59 @@ def test_offline_verifier_checks_and_can_require_timestamps(tsa, session, tmp_pa
     bare.write_text(json.dumps(rec) + "\n")
     out = run(str(export), str(keys), [str(bare)], tsa_certs=str(certs), require_timestamps=True)
     assert out["ok"] is False
+
+
+def _crl(tsa, revoked=(), *, issuer_key=None, when=None, reason=None):
+    now = datetime.now(UTC)
+    b = (x509.CertificateRevocationListBuilder().issuer_name(_name("Test TSA Root"))
+         .last_update(now - timedelta(minutes=1)).next_update(now + timedelta(days=7)))
+    for serial in revoked:
+        r = (x509.RevokedCertificateBuilder().serial_number(serial)
+             .revocation_date(when or now - timedelta(hours=1)))
+        if reason:
+            r = r.add_extension(x509.CRLReason(reason), critical=False)
+        b = b.add_revoked_certificate(r.build())
+    return b.sign(issuer_key or tsa.ca_key, hashes.SHA256()).public_bytes(
+        serialization.Encoding.PEM)
+
+
+def test_revoked_tsa_certificate_is_rejected(tsa):
+    plain = tsa.authority()
+    stamp = plain.stamp(b"m")
+
+    def verify(crl):
+        return TimestampAuthority(None, _pem(tsa.ca), crl_data=crl).verify(stamp["token"], b"m")
+
+    # A current CRL that does not list the signer: accepted.
+    assert verify(_crl(tsa))["serial"] == stamp["serial"]
+    assert verify(_crl(tsa, [12345]))["serial"] == stamp["serial"]
+    # Revoked before the token was issued: refused.
+    with pytest.raises(TimestampError, match="revoked before"):
+        verify(_crl(tsa, [tsa.cert.serial_number]))
+    # Revoked afterwards for an ordinary reason: the earlier timestamp stands...
+    later = datetime.now(UTC) + timedelta(hours=1)
+    assert verify(_crl(tsa, [tsa.cert.serial_number], when=later))["serial"] == stamp["serial"]
+    # ...but not when the key was compromised.
+    with pytest.raises(TimestampError, match="key compromise"):
+        verify(_crl(tsa, [tsa.cert.serial_number], when=later,
+                    reason=x509.ReasonFlags.key_compromise))
+
+
+def test_crl_must_be_trusted_and_must_cover_the_signer(tsa):
+    stamp = tsa.authority().stamp(b"m")
+    forged_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with pytest.raises(TimestampError, match="not signed by a pinned"):
+        TimestampAuthority(None, _pem(tsa.ca), crl_data=_crl(tsa, issuer_key=forged_key)).verify(
+            stamp["token"], b"m")
+    # A CRL from some other issuer does not count as having checked.
+    now = datetime.now(UTC)
+    other = (x509.CertificateRevocationListBuilder().issuer_name(_name("Someone Else"))
+             .last_update(now).next_update(now + timedelta(days=1))
+             .sign(forged_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+    with pytest.raises(TimestampError, match="no CRL covers"):
+        TimestampAuthority(None, _pem(tsa.ca), crl_data=other).verify(stamp["token"], b"m")
+    # New tokens are refused too once the certificate is on the list.
+    revoking = TimestampAuthority("http://tsa.test", _pem(tsa.ca), client=tsa.client,
+                                  crl_data=_crl(tsa, [tsa.cert.serial_number]))
+    with pytest.raises(TimestampError, match="revoked"):
+        revoking.stamp(b"n")

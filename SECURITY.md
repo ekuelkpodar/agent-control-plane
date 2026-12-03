@@ -59,7 +59,9 @@ security boundary**: every property below is enforced by the control plane.
   accept encrypted assertions and does not sign its AuthnRequests. Have it
   reviewed before relying on it; OIDC remains the better-trodden path.
 - **Trusted timestamps** are trusted by pinning the authority's certificate.
-  There is no revocation checking of that certificate.
+  Revocation is checked against CRLs you supply (`ACP_TSA_CRL_FILE`,
+  `acp-audit-verify --tsa-crl`); nothing fetches them for you, there is no
+  OCSP, and a stale list is not detected.
 - **Tool sandbox** is process-level (separate process, empty environment,
   rlimits, network namespace). It is not a microVM. For untrusted code set a
   sandboxed `runtimeClassName` (gVisor, Kata) as well.

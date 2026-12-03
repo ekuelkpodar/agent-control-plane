@@ -176,6 +176,8 @@ class Settings(BaseSettings):
     # TSA certificates (or their issuing CA) that are trusted.
     tsa_url: str | None = Field(default=None)
     tsa_cert_file: str | None = Field(default=None)
+    # Optional CRL(s) for the TSA certificate's issuer (PEM or DER); you keep it current.
+    tsa_crl_file: str | None = Field(default=None)
     event_retention_days: int = Field(default=0)  # 0 = keep
     # If the ledger cannot be written on a denial path, the record is spooled
     # here and replayed into the ledger once it is writable again.

@@ -197,6 +197,9 @@ from group membership.
 - `ACP_TSA_URL` and `ACP_TSA_CERT_FILE`: each published checkpoint carries an
   RFC 3161 timestamp from that authority. Verify offline with
   `acp-audit-verify ... --tsa-certs tsa.pem --require-timestamps`.
+  `ACP_TSA_CRL_FILE` (and `--tsa-crl` offline) adds the issuer's revocation
+  list: a token signed by a certificate revoked at the time is refused.
+  Refresh the file on the issuer's schedule; nothing downloads it.
 - Policy trial: `PUT /api/v1/policies {"mode": "shadow", ...}` stores a
   candidate that is evaluated but not enforced. Review
   `GET /api/v1/policies/shadow/report`, then `POST /api/v1/policies/shadow/promote`.

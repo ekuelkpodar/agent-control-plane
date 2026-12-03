@@ -192,8 +192,53 @@ def _trusted(cert: x509.Certificate, anchors: list[x509.Certificate]) -> bool:
     return False
 
 
+def load_crls(data: bytes) -> list[x509.CertificateRevocationList]:
+    """CRLs from a file holding one DER CRL or any number of PEM CRLs."""
+    marker = b"-----BEGIN X509 CRL-----"
+    if marker not in data:
+        return [x509.load_der_x509_crl(data)]
+    return [x509.load_pem_x509_crl(marker + chunk) for chunk in data.split(marker)[1:]]
+
+
+def check_revocation(cert: x509.Certificate, gen_time: datetime,
+                     anchors: list[x509.Certificate],
+                     crls: list[x509.CertificateRevocationList]) -> None:
+    """Refuse a token whose signing certificate was revoked when it signed.
+
+    A CRL counts only if a pinned certificate signed it. A timestamp made
+    before the revocation date stays valid, as RFC 3161 intends, unless the
+    reason is key compromise (the date of a compromise is not trustworthy).
+    When CRLs are supplied, one of them must cover the signer's issuer: a
+    missing list is an error, not a pass.
+    """
+    covered = False
+    for crl in crls:
+        if crl.issuer != cert.issuer:
+            continue
+        issuer = next((a for a in anchors if a.subject == crl.issuer
+                       and crl.is_signature_valid(a.public_key())), None)
+        if issuer is None:
+            raise TimestampError("a CRL for the TSA's issuer is not signed by a pinned certificate")
+        covered = True
+        revoked = crl.get_revoked_certificate_by_serial_number(cert.serial_number)
+        if revoked is None:
+            continue
+        try:
+            reason = revoked.extensions.get_extension_for_class(x509.CRLReason).value.reason
+        except x509.ExtensionNotFound:
+            reason = None
+        compromised = reason in (x509.ReasonFlags.key_compromise, x509.ReasonFlags.ca_compromise)
+        if compromised or revoked.revocation_date_utc <= gen_time:
+            raise TimestampError(
+                "time-stamp signing certificate was revoked"
+                + (" (key compromise)" if compromised else " before the token was issued"))
+    if not covered:
+        raise TimestampError("no CRL covers the time-stamp signer's issuer")
+
+
 def verify_token(token_der: bytes, digest: bytes, anchors: list[x509.Certificate], *,
-                 nonce: int | None = None) -> dict[str, Any]:
+                 nonce: int | None = None,
+                 crls: list[x509.CertificateRevocationList] | None = None) -> dict[str, Any]:
     """Verify a DER ``TimeStampResp`` over ``digest`` (SHA-256 of the stamped
     bytes). Returns {"gen_time", "serial", "tsa", "policy"}; raises
     TimestampError on any failure."""
@@ -298,6 +343,8 @@ def verify_token(token_der: bytes, digest: bytes, anchors: list[x509.Certificate
         raise TimestampError("signing certificate was not valid at genTime")
     if not _trusted(cert, anchors):
         raise TimestampError("time-stamp signer is not trusted (not in the pinned TSA bundle)")
+    if crls:
+        check_revocation(cert, gen_time, anchors, crls)
     return {"gen_time": gen_time.isoformat(), "serial": str(serial), "policy": policy,
             "tsa": cert.subject.rfc4514_string()}
 
@@ -305,11 +352,15 @@ def verify_token(token_der: bytes, digest: bytes, anchors: list[x509.Certificate
 class TimestampAuthority:
     """Client for one TSA plus the pinned certificates that make it trusted."""
 
-    def __init__(self, url: str | None, trusted_pem: bytes, *, client=None, timeout: float = 10.0):
+    def __init__(self, url: str | None, trusted_pem: bytes, *, client=None, timeout: float = 10.0,
+                 crl_data: bytes | None = None):
         self.url = url
         self.anchors = _load_trusted(trusted_pem)
         if not self.anchors:
             raise ValueError("TSA trust bundle contains no certificates")
+        # Optional revocation lists, obtained by the operator (this code makes
+        # no network call to fetch them) and checked on every verification.
+        self.crls = load_crls(crl_data) if crl_data else []
         self._client = client
         self._timeout = timeout
 
@@ -319,8 +370,12 @@ class TimestampAuthority:
             if settings.tsa_url:
                 raise ValueError("ACP_TSA_URL requires ACP_TSA_CERT_FILE (pinned TSA certificates)")
             return None
+        crl_data = None
+        if getattr(settings, "tsa_crl_file", None):
+            with open(settings.tsa_crl_file, "rb") as fh:
+                crl_data = fh.read()
         with open(settings.tsa_cert_file, "rb") as fh:
-            return cls(settings.tsa_url, fh.read())
+            return cls(settings.tsa_url, fh.read(), crl_data=crl_data)
 
     def stamp(self, message: bytes) -> dict[str, Any]:
         """Obtain and verify a token over ``message``. Returns
@@ -336,9 +391,9 @@ class TimestampAuthority:
                            headers={"Content-Type": "application/timestamp-query"},
                            timeout=self._timeout)
         resp.raise_for_status()
-        info = verify_token(resp.content, digest, self.anchors, nonce=nonce)
+        info = verify_token(resp.content, digest, self.anchors, nonce=nonce, crls=self.crls)
         return {"token": base64.b64encode(resp.content).decode(), **info}
 
     def verify(self, token_b64: str, message: bytes) -> dict[str, Any]:
         return verify_token(base64.b64decode(token_b64), hashlib.sha256(message).digest(),
-                            self.anchors)
+                            self.anchors, crls=self.crls)
