@@ -29,10 +29,11 @@ class CorrelationMiddleware(BaseHTTPMiddleware):
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, authenticator: Authenticator, max_failures_per_minute: int = 20):
+    def __init__(self, app, authenticator: Authenticator, max_failures_per_minute: int = 20,
+                 throttle=None):
         super().__init__(app)
         self._auth = authenticator
-        self._throttle = FailureThrottle(max_failures_per_minute)
+        self._throttle = throttle or FailureThrottle(max_failures_per_minute)
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path

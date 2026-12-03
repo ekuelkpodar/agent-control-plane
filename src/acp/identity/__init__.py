@@ -144,8 +144,8 @@ class OIDCVerifier:
 # ---------------------------------------------------------------- throttle
 
 class FailureThrottle:
-    """Sliding one-minute window of failed authentications per client address.
-    Per process; put a shared rate limiter at the ingress for fleet-wide limits."""
+    """Sliding one-minute window of failed authentications per client address,
+    per process. ``SharedFailureThrottle`` is the fleet-wide one."""
 
     def __init__(self, max_failures: int):
         self._max = max_failures
@@ -164,6 +164,67 @@ class FailureThrottle:
     def record(self, client: str) -> None:
         with self._lock:
             self._hits.setdefault(client, []).append(time.time())
+
+
+class SharedFailureThrottle:
+    """Failed-authentication counter kept in the database, so the limit holds
+    across every replica. Counts the current and the previous minute. If the
+    database cannot be reached the per-process throttle still applies."""
+
+    def __init__(self, max_failures: int, session_factory):
+        self._max = max_failures
+        self._session_factory = session_factory
+        self._local = FailureThrottle(max_failures)
+
+    def blocked(self, client: str) -> bool:
+        if self._max <= 0:
+            return False
+        if self._local.blocked(client):
+            return True
+        from sqlalchemy import func
+
+        from acp.db.models import AuthFailure
+
+        minute = int(time.time() // 60)
+        try:
+            with self._session_factory() as session:
+                total = session.execute(
+                    select(func.coalesce(func.sum(AuthFailure.count), 0)).where(
+                        AuthFailure.client == client, AuthFailure.window >= minute - 1)
+                ).scalar_one()
+            return int(total) >= self._max
+        except Exception as exc:
+            log.warning("shared auth throttle unavailable (%s); using per-process counter", exc)
+            return False
+
+    def record(self, client: str) -> None:
+        self._local.record(client)
+        from sqlalchemy.exc import IntegrityError
+
+        from acp.db.models import AuthFailure
+
+        minute = int(time.time() // 60)
+        try:
+            with self._session_factory() as session:
+                bump = (AuthFailure.__table__.update()
+                        .where(AuthFailure.client == client, AuthFailure.window == minute)
+                        .values(count=AuthFailure.count + 1))
+                if session.execute(bump).rowcount == 0:
+                    try:
+                        session.add(AuthFailure(client=client, window=minute, count=1))
+                        session.flush()
+                    except IntegrityError:  # another replica inserted the row first
+                        session.rollback()
+                        session.execute(bump)
+                session.commit()
+        except Exception as exc:
+            log.warning("could not record auth failure in shared throttle: %s", exc)
+
+
+def build_throttle(settings: Settings, session_factory):
+    if (settings.auth_throttle_backend or "database").lower() == "memory":
+        return FailureThrottle(settings.auth_max_failures_per_minute)
+    return SharedFailureThrottle(settings.auth_max_failures_per_minute, session_factory)
 
 
 # ---------------------------------------------------------------- entry point

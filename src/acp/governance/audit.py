@@ -152,7 +152,7 @@ class AuditLedger:
                  cipher: EnvelopeCipher | None = None):
         self._signer = signer or Ed25519Signer(None, purpose="Audit ledger")
         retired = list((keyring.public_keys().values()) if keyring else [])
-        self.keyring = KeyRing([self._signer.public_key_b64, *retired])
+        self.keyring = KeyRing([*self._signer.verify_keys_b64(), *retired])
         self._cipher = cipher
 
     @property

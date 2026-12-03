@@ -426,6 +426,12 @@ def authorize_tool_call(
             raise PolicyDenied(problem)
         consumed_approval = ap
         plan_approval = {"id": ap.id, "status": "approved", "tool_ids": [tool_id]}
+    # A step-level approval raised mid-run covers one exact call: the same
+    # tool with other arguments (or another agent) needs its own approval.
+    if plan_approval and plan_approval.get("bound_call_hash") and (
+            plan_approval["bound_call_hash"]
+            != approval_svc.action_hash(tool_action(tool_id, agent_id, args))):
+        plan_approval = None
 
     # 3c. ABAC (clearance, risk ceiling, delegation scope) — before anyone is
     # asked to approve a call that could never be allowed.
@@ -637,9 +643,11 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
             approved_plan = detail.get("plan") or {}
             covered_tools = [s.get("tool_id") for s in approved_plan.get("steps", [])
                              if s.get("tool_id")]
-            if not approved_plan and detail.get("tool_id"):
-                covered_tools = [detail["tool_id"]]  # step-level approval raised mid-run
             plan_approval = {"id": ap.id, "status": "approved", "tool_ids": covered_tools}
+            if not approved_plan and detail.get("tool_id"):
+                # Step-level approval raised mid-run: bound to that one call.
+                plan_approval["tool_ids"] = [detail["tool_id"]]
+                plan_approval["bound_call_hash"] = ap.action_hash
             return _run_workflow(session, container, task, principal,
                                  plan_approval=plan_approval)
         # rejected or expired

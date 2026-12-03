@@ -14,33 +14,50 @@ replicas and restarts.
 from __future__ import annotations
 
 import base64
+import json
 import time
 from typing import Any
 
 import jwt
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from acp.core.crypto import Ed25519Signer
+from acp.core.crypto import Ed25519Signer, Signer, key_id_for
 from acp.core.errors import PolicyDenied
 from acp.core.utils import new_id, utcnow
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
 class DelegationIssuer:
     AUDIENCE = "acp-tool-gateway"
     ISSUER = "acp-control-plane"
 
-    def __init__(self, signer: Ed25519Signer | None = None):
+    def __init__(self, signer: Signer | None = None):
+        # The signer may hold its key elsewhere (Vault Transit), so tokens are
+        # assembled here and only the signature is requested from it.
         self._signer = signer or Ed25519Signer(None, purpose="Delegation token")
-        self._private = Ed25519PrivateKey.from_private_bytes(self._signer.seed)
-        self._public = self._private.public_key()
         self.key_id = self._signer.key_id
+        self._public: dict[str, Ed25519PublicKey] = {}
+        self._raw: dict[str, bytes] = {}
+        for b64 in self._signer.verify_keys_b64():
+            raw = base64.b64decode(b64)
+            self._raw[key_id_for(raw)] = raw
+            self._public[key_id_for(raw)] = Ed25519PublicKey.from_public_bytes(raw)
 
     def jwks(self) -> dict[str, Any]:
-        x = base64.urlsafe_b64encode(self._signer.public_key).rstrip(b"=").decode()
         return {"keys": [{"kty": "OKP", "crv": "Ed25519", "use": "sig", "alg": "EdDSA",
-                          "kid": self.key_id, "x": x}]}
+                          "kid": kid, "x": _b64url(raw)} for kid, raw in self._raw.items()]}
+
+    def _encode(self, claims: dict[str, Any]) -> str:
+        header = {"alg": "EdDSA", "typ": "JWT", "kid": self.key_id}
+        signing_input = (_b64url(json.dumps(header, separators=(",", ":")).encode()) + "."
+                         + _b64url(json.dumps(claims, separators=(",", ":")).encode()))
+        signature = base64.b64decode(self._signer.sign(signing_input.encode()))
+        return signing_input + "." + _b64url(signature)
 
     def issue(
         self,
@@ -67,14 +84,17 @@ class DelegationIssuer:
             "iat": now,
             "exp": now + ttl_seconds,
         }
-        token = jwt.encode(claims, self._private, algorithm="EdDSA", headers={"kid": self.key_id})
+        token = self._encode(claims)
         return {"token": token, "jti": jti, "claims": claims, "expires_at": utcnow()}
 
     def validate(self, token: str, *, tenant_id: str, session: Session | None = None,
                  revoked_jtis: set[str] | None = None) -> dict[str, Any]:
         try:
+            key = self._public.get(jwt.get_unverified_header(token).get("kid") or "")
+            if key is None:
+                raise jwt.InvalidKeyError("unknown signing key")
             claims = jwt.decode(
-                token, self._public, algorithms=["EdDSA"], audience=self.AUDIENCE,
+                token, key, algorithms=["EdDSA"], audience=self.AUDIENCE,
                 issuer=self.ISSUER, options={"require": ["exp", "jti", "tenant", "iss"]},
             )
         except jwt.PyJWTError as exc:

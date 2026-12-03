@@ -55,6 +55,51 @@ _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 
 
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(r"(?<![\w.])\+?\d[\d ().-]{8,16}\d(?![\w.])")
+
+# Keys whose values stay readable in strict mode: identifiers and enumerations
+# the platform itself produces, never free text supplied by users or tools.
+DEFAULT_PUBLIC_KEYS = frozenset({
+    "id", "task_id", "agent_id", "tool_id", "approval_id", "tenant_id", "step_id", "seq",
+    "status", "decision", "event_type", "type", "kind", "risk_level", "risk_score", "scope",
+    "role", "version", "result", "action", "action_hash", "policy_version_hash", "path",
+    "required_approvals", "approvals_received", "count", "cost", "amount", "limit",
+})
+
+
+class _RedactionConfig:
+    strict = False
+    public_keys: frozenset[str] = DEFAULT_PUBLIC_KEYS
+    extra_patterns: frozenset[str] = frozenset()
+    detector = None  # callable(str) -> str, e.g. a Presidio or DLP-service wrapper
+
+
+_cfg = _RedactionConfig()
+
+
+def configure_redaction(*, strict: bool = False, public_keys: str = "",
+                        extra_patterns: str = "", detector: str = "") -> None:
+    """Process-wide redaction settings (called once at start-up).
+
+    strict           plaintext sinks (the event log) keep only values under
+                     allow-listed keys; everything else becomes a digest.
+    public_keys      extra allow-listed key names, comma separated.
+    extra_patterns   opt-in value patterns: "email", "phone".
+    detector         "package.module:function" taking and returning a string;
+                     the hook for an NER/DLP engine. Applied to every string.
+    """
+    _cfg.strict = strict
+    _cfg.public_keys = DEFAULT_PUBLIC_KEYS | {k.strip() for k in public_keys.split(",") if k.strip()}
+    _cfg.extra_patterns = frozenset(p.strip().lower() for p in extra_patterns.split(",") if p.strip())
+    _cfg.detector = None
+    if detector:
+        import importlib
+
+        module, _, name = detector.partition(":")
+        _cfg.detector = getattr(importlib.import_module(module), name)
+
+
 def _luhn(number: str) -> bool:
     digits = [int(c) for c in number if c.isdigit()]
     if not 13 <= len(digits) <= 19:
@@ -80,6 +125,12 @@ def _scrub_string(s: str) -> str:
     s = _SSN_RE.sub(lambda m: _mask("ssn", m.group(0)), s)
     s = _CARD_RE.sub(lambda m: _mask("pan", m.group(0)) if _luhn(m.group(0)) else m.group(0), s)
     s = _IBAN_RE.sub(lambda m: _mask("iban", m.group(0)), s)
+    if "email" in _cfg.extra_patterns:
+        s = _EMAIL_RE.sub(lambda m: _mask("email", m.group(0)), s)
+    if "phone" in _cfg.extra_patterns:
+        s = _PHONE_RE.sub(lambda m: _mask("phone", m.group(0)), s)
+    if _cfg.detector is not None:
+        s = _cfg.detector(s)
     return s
 
 
@@ -104,18 +155,34 @@ def sensitive_fields(json_schema: dict | None) -> set[str]:
     return out
 
 
-def redact(obj: Any, extra_keys: set[str] | frozenset[str] = frozenset()) -> Any:
-    """Redact-before-write: replace secret/PII values with digests, never raw values."""
+def _digest_marker(value: Any) -> dict:
+    return {"__redacted__": True, "digest": sha256_hex(canonical_json(value))}
+
+
+def redact(obj: Any, extra_keys: set[str] | frozenset[str] = frozenset(), *,
+           plaintext_sink: bool = False, _key: str | None = None) -> Any:
+    """Redact-before-write: replace secret/PII values with digests, never raw values.
+
+    Two layers. Declared: keys named sensitive (by pattern, or by a tool
+    schema's ``x-sensitive``) are always replaced. Detected: value patterns and
+    the optional detector scrub free text, which is best effort by nature.
+
+    ``plaintext_sink=True`` marks a destination stored unencrypted (the event
+    log). There, strict mode replaces every value whose key is not on the
+    public allow-list, so nothing depends on detection."""
+    strict = plaintext_sink and _cfg.strict
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
             if str(k) in extra_keys or _SECRET_KEY_RE.search(str(k)):
-                out[k] = {"__redacted__": True, "digest": sha256_hex(canonical_json(v))}
+                out[k] = _digest_marker(v)
             else:
-                out[k] = redact(v, extra_keys)
+                out[k] = redact(v, extra_keys, plaintext_sink=plaintext_sink, _key=str(k))
         return out
     if isinstance(obj, (list, tuple)):
-        return [redact(v, extra_keys) for v in obj]
+        return [redact(v, extra_keys, plaintext_sink=plaintext_sink, _key=_key) for v in obj]
+    if strict and obj is not None and not isinstance(obj, bool) and _key not in _cfg.public_keys:
+        return _digest_marker(obj)
     if isinstance(obj, str):
         return _scrub_string(obj)
     return obj

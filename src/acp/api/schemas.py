@@ -76,9 +76,16 @@ class ToolInvoke(BaseModel):
 
 
 # ---------------------------------------------------------------- approvals
+class ApprovalDelegationCreate(BaseModel):
+    delegate: str
+    expires_in_hours: float = 24
+    max_risk_level: str = "critical"
+    reason: str = ""
+
+
 class ApprovalDecide(BaseModel):
     # The approver is the authenticated caller. A client-supplied name is
-    # accepted for backward compatibility and ignored.
+    # accepted so 0.1 clients keep working, and ignored.
     decided_by: str | None = None
     note: str | None = None
 

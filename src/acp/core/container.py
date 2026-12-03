@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 
 from acp.core import posture
 from acp.core.config import Settings
-from acp.core.crypto import Ed25519Signer, EnvelopeCipher, KeyRing
+from acp.core.crypto import KeyRing, build_cipher, build_signer, build_vault_client
+from acp.core.utils import configure_redaction
 from acp.db import get_engine, get_session_factory, init_db
 from acp.evaluation import run_evaluation  # noqa: F401  (re-export for services)
 from acp.events import EventBus, InProcessEventBus, RedisStreamsEventBus
@@ -63,6 +64,10 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
                 "refusing to start in production with an insecure configuration:\n  - "
                 + "\n  - ".join(problems))
     configure_observability(otlp_endpoint=settings.otlp_endpoint)
+    configure_redaction(strict=settings.redaction_strict,
+                        public_keys=settings.redaction_public_keys,
+                        extra_patterns=settings.redaction_extra_patterns,
+                        detector=settings.redaction_detector)
     if settings.auto_migrate and not settings.is_production:
         init_db(settings.database_url)  # production schema is managed by Alembic only
     session_factory = get_session_factory(settings.database_url)
@@ -70,10 +75,14 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
 
     policy_engine = build_policy_engine(settings)
     risk_engine = RiskEngine(settings)
-    ledger_signer = Ed25519Signer(settings.ledger_signing_key_b64, purpose="Audit ledger")
+    uses_vault = (settings.signer_backend.lower() == "vault-transit"
+                  or bool(settings.data_encryption_transit_key))
+    vault = build_vault_client(settings) if uses_vault else None
+    ledger_signer = build_signer(settings, purpose="Audit ledger", vault=vault,
+                                 seed_b64=settings.ledger_signing_key_b64,
+                                 transit_key=settings.ledger_transit_key)
     retired = KeyRing([k for k in settings.ledger_verify_keys_b64.split(",") if k.strip()])
-    ledger = AuditLedger(ledger_signer, retired,
-                         EnvelopeCipher(settings.data_encryption_key_b64))
+    ledger = AuditLedger(ledger_signer, retired, build_cipher(settings, vault))
     if settings.redis_url:
         event_bus: EventBus = RedisStreamsEventBus(settings.redis_url)
     else:
@@ -86,8 +95,10 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
         risk_engine=risk_engine,
         audit_ledger=ledger,
         event_bus=event_bus,
-        delegation_issuer=DelegationIssuer(
-            Ed25519Signer(settings.delegation_signing_key_b64, purpose="Delegation token")),
+        delegation_issuer=DelegationIssuer(build_signer(
+            settings, purpose="Delegation token", vault=vault,
+            seed_b64=settings.delegation_signing_key_b64,
+            transit_key=settings.delegation_transit_key)),
         secret_broker=build_secret_broker(settings),
         sealer=RegistrySealer(ledger_signer, ledger.keyring),
         tool_executor=LocalFunctionToolExecutor(),

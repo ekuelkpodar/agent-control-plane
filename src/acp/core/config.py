@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     bootstrap_key_enabled: bool = Field(default=True)
     require_tenant_header: bool = Field(default=True)  # for the bootstrap credential only
     auth_max_failures_per_minute: int = Field(default=20)  # per client address; then 429
+    # database: the counter is shared by every replica. memory: per process.
+    auth_throttle_backend: str = Field(default="database")
 
     # OIDC bearer tokens (human users via the enterprise IdP).
     oidc_issuer: str | None = Field(default=None)
@@ -69,12 +71,33 @@ class Settings(BaseSettings):
     vault_token_file: str | None = Field(default=None)
     vault_kv_mount: str = Field(default="secret")
     vault_path_prefix: str = Field(default="acp/tools")
+    vault_namespace: str | None = Field(default=None)
+    # TLS to Vault: CA bundle, and a client certificate for mutual TLS.
+    vault_ca_file: str | None = Field(default=None)
+    vault_client_cert_file: str | None = Field(default=None)
+    vault_client_key_file: str | None = Field(default=None)
+    vault_transit_mount: str = Field(default="transit")
+
+    # --- Key custody ---
+    # local: private keys are read from the *_KEY_B64 settings below.
+    # vault-transit: keys stay in Vault Transit; the service only asks for signatures.
+    signer_backend: str = Field(default="local")
+    ledger_transit_key: str | None = Field(default=None)       # Vault transit key name
+    delegation_transit_key: str | None = Field(default=None)
+    # Wrap tenant data keys with a Vault Transit key instead of a local master key.
+    data_encryption_transit_key: str | None = Field(default=None)
+    # Refuse to start unless OpenSSL runs a FIPS provider; no non-FIPS primitives.
+    fips_mode: bool = Field(default=False)
 
     # --- Governance knobs ---
     approval_ttl_seconds: int = Field(default=900)  # approval expiry; timeout == DENY
     allow_self_approval: bool = Field(default=False)  # requester may never approve by default
     # Distinct approvers required per risk level, e.g. "critical:2,high:1".
     approvals_required_by_risk: str = Field(default="")
+    # Open approvals older than this are escalated by the worker (0 = never):
+    # flagged, audited, and announced to the webhook below.
+    approval_escalate_after_seconds: int = Field(default=0)
+    approval_escalation_webhook_url: str | None = Field(default=None)
     risk_approval_threshold: float = Field(default=70.0)
     high_risk_score: float = Field(default=50.0)
     critical_risk_score: float = Field(default=75.0)
@@ -106,6 +129,15 @@ class Settings(BaseSettings):
     audit_checkpoint_webhook_url: str | None = Field(default=None)  # e.g. SIEM HTTP collector
     audit_checkpoint_interval_seconds: int = Field(default=300)
     event_retention_days: int = Field(default=0)  # 0 = keep
+    # If the ledger cannot be written on a denial path, the record is spooled
+    # here and replayed into the ledger once it is writable again.
+    audit_spool_dir: str | None = Field(default=None)  # default: <tmp>/acp-audit-spool
+
+    # --- Redaction ---
+    redaction_strict: bool = Field(default=False)  # allow-list mode for the event log
+    redaction_public_keys: str = Field(default="")
+    redaction_extra_patterns: str = Field(default="")  # "email,phone"
+    redaction_detector: str = Field(default="")  # "package.module:function"
 
     # --- Models (mock by default) ---
     default_model_provider: str = Field(default="mock")

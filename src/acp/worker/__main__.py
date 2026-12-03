@@ -24,8 +24,9 @@ from acp.core.container import AppContainer, build_container
 from acp.core.errors import ACPError
 from acp.core.utils import utcnow
 from acp.db import bind_tenant
-from acp.db.models import AuditChainHead, AuditPayload, Event, Task, Tenant
+from acp.db.models import AuditChainHead, AuditPayload, AuthFailure, Event, Task, Tenant
 from acp.events import relay_outbox
+from acp.governance import spool
 from acp.orchestrator import service as orch
 
 log = logging.getLogger(__name__)
@@ -90,6 +91,46 @@ def publish_checkpoints(container: AppContainer) -> int:
     return done
 
 
+def escalate_approvals(container: AppContainer) -> int:
+    """Flag approvals nobody has decided within the escalation threshold, record
+    it, and tell the escalation webhook (pager, chat, ticketing)."""
+    cfg = container.settings
+    if cfg.approval_escalate_after_seconds <= 0:
+        return 0
+    from acp.governance import approvals as approval_svc
+
+    done = 0
+    with container.session() as session:
+        for ap in approval_svc.due_for_escalation(session, cfg.approval_escalate_after_seconds):
+            bind_tenant(session, ap.tenant_id)
+            ap.escalated_at = utcnow()
+            ap.escalation_level += 1
+            notice = {"approval_id": ap.id, "tenant_id": ap.tenant_id, "task_id": ap.task_id,
+                      "risk_level": ap.risk_level, "action_summary": ap.action_summary,
+                      "requested_by": ap.requested_by,
+                      "requested_at": ap.requested_at.isoformat(),
+                      "expires_at": ap.expires_at.isoformat()}
+            delivered = None
+            if cfg.approval_escalation_webhook_url:
+                try:
+                    import httpx
+
+                    httpx.post(cfg.approval_escalation_webhook_url, json=notice,
+                               timeout=5.0).raise_for_status()
+                    delivered = True
+                except Exception as exc:
+                    log.error("approval escalation webhook failed for %s: %s", ap.id, exc)
+                    delivered = False
+            container.audit_ledger.append(
+                session, tenant_id=ap.tenant_id, task_id=ap.task_id,
+                event_type="ApprovalEscalated",
+                actor={"type": "worker", "principal": "acp-worker"}, action="approval.escalate",
+                inputs={**notice, "webhook_delivered": delivered}, result="escalated")
+            done += 1
+        session.commit()
+    return done
+
+
 def apply_retention(container: AppContainer) -> dict:
     cfg = container.settings
     out = {"payloads": 0, "events": 0}
@@ -100,6 +141,8 @@ def apply_retention(container: AppContainer) -> dict:
             out["payloads"] = session.execute(
                 delete(AuditPayload).where(AuditPayload.created_at < cutoff,
                                            AuditPayload.tenant_id.not_in(held))).rowcount
+        # Shared auth-throttle counters older than an hour are of no use.
+        session.execute(delete(AuthFailure).where(AuthFailure.window < int(time.time() // 60) - 60))
         if cfg.event_retention_days > 0:
             cutoff = utcnow() - timedelta(days=cfg.event_retention_days)
             out["events"] = session.execute(
@@ -115,6 +158,10 @@ def tick(container: AppContainer, state: dict) -> None:
             log.info("relayed %d outbox events", n)
     run_queued(container)
     recover_stale(container)
+    spool.drain(container)
+    n = escalate_approvals(container)
+    if n:
+        log.info("escalated %d approvals", n)
     now = time.time()
     if now - state.get("checkpoint_at", 0) >= container.settings.audit_checkpoint_interval_seconds:
         state["checkpoint_at"] = now
