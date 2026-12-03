@@ -6,4 +6,4 @@ Architecture spine (see docs/research/architecture-analysis.md):
 Observability + audit are cross-cutting concerns.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

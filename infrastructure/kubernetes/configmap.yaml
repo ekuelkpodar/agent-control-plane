@@ -1,0 +1,24 @@
+# Non-secret configuration shared by the API and the worker.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: acp-config
+  namespace: agent-control-plane
+data:
+  ACP_ENVIRONMENT: "production"
+  ACP_AUTO_MIGRATE: "false"
+  # The bootstrap key is for first-time provisioning only. Mint per-principal
+  # keys (POST /api/v1/api-keys) or configure OIDC, then keep this "false".
+  ACP_BOOTSTRAP_KEY_ENABLED: "false"
+  OPA_URL: "http://127.0.0.1:8181"   # sidecar in the same pod
+  ACP_SECRET_BROKER: "vault"
+  VAULT_ADDR: "https://vault.example.internal:8200"   # REPLACE
+  ACP_VAULT_TOKEN_FILE: "/var/run/secrets/vault/token"
+  ACP_AUDIT_CHECKPOINT_DIR: "/var/lib/acp/checkpoints"
+  ACP_APPROVALS_REQUIRED_BY_RISK: "critical:2"
+  ACP_REQUIRE_AGENT_VALIDATION: "true"
+  LOG_LEVEL: "INFO"
+  # OIDC: fill in for human users.
+  ACP_OIDC_ISSUER: ""
+  ACP_OIDC_AUDIENCE: ""
+  ACP_OIDC_JWKS_URL: ""

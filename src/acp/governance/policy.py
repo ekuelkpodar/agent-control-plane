@@ -200,7 +200,9 @@ class OPAEngine:
     def __init__(self, opa_url: str, timeout: float = 2.0, token: str | None = None,
                  revision_ttl: float = 30.0, client: httpx.Client | None = None):
         self._base = opa_url.rstrip("/")
-        self._url = self._base + "/v1/data/acp/authz"
+        # The bundle's decision document is the `result` rule of package acp.authz.
+        # (Querying the package root returns its default `decision`, which is deny.)
+        self._url = self._base + "/v1/data/acp/authz/result"
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         self._client = client or httpx.Client(timeout=timeout, headers=headers)
         self._revision_ttl = revision_ttl

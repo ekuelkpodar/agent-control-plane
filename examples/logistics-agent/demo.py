@@ -12,10 +12,16 @@ is never told the mocks are real: the server executes the demo carrier
 adapters through the same governed tool-invocation choke point
 (authorization, credential brokering, audit) as any production tool.
 
+Identity: the demo uses the bootstrap key (ACP_API_KEY) ONCE, to mint two
+per-principal API keys in the demo tenant: an operator (tenant_admin) who
+registers the agent and runs tasks, and a separate approver. Role and tenant
+come from the key, not from request headers, and the operator cannot approve
+its own request (separation of duties).
+
 Environment:
     ACP_API_URL   base URL of the API, e.g. http://localhost:8000  (default)
-    ACP_API_KEY   Bearer API key                                    (required)
-    ACP_TENANT_ID tenant scope header                               (default: demo-logistics)
+    ACP_API_KEY   bootstrap API key                                 (required)
+    ACP_TENANT_ID tenant to provision the demo in                   (default: demo-logistics)
 
 Two scenarios run:
   A. Best quote $2,100 (< $2,500 budget) -> approval required -> APPROVE -> booked.
@@ -93,14 +99,16 @@ def best_quote(quotes: list[dict]) -> dict:
 # HTTP helper (stdlib only — no dependencies)
 # ----------------------------------------------------------------------------
 
-def call(method: str, path: str, body: dict | None = None, role: str | None = None) -> dict:
-    headers = {
-        "Authorization": f"Bearer {API_KEY}",
-        "X-Tenant-ID": TENANT,
-        "Content-Type": "application/json",
-    }
-    if role:
-        headers["X-Role"] = role  # RBAC: viewer (default) | approver | tenant_admin ...
+KEYS: dict[str, str] = {}  # principal name -> minted API key
+
+
+def call(method: str, path: str, body: dict | None = None, as_: str = "operator") -> dict:
+    if as_ == "bootstrap":
+        # Only the bootstrap credential may choose a tenant with X-Tenant-ID.
+        headers = {"Authorization": f"Bearer {API_KEY}", "X-Tenant-ID": TENANT}
+    else:
+        headers = {"Authorization": f"Bearer {KEYS[as_]}"}
+    headers["Content-Type"] = "application/json"
     req = urllib.request.Request(
         f"{API}/api/v1{path}",
         data=json.dumps(body).encode() if body is not None else None,
@@ -137,6 +145,15 @@ def wait_for_status(task_id: str, *wanted: str) -> dict:
 # ----------------------------------------------------------------------------
 # Scenario setup (shared)
 # ----------------------------------------------------------------------------
+
+def provision_identities() -> None:
+    stage(0, "Mint per-principal API keys (bootstrap key used once)")
+    for name, role in (("operator", "tenant_admin"), ("approver", "approver")):
+        rec = call("POST", "/api-keys", {"principal": f"demo-{name}", "role": role},
+                   as_="bootstrap")
+        KEYS[name] = rec["api_key"]
+        print(f"  {name}: principal=demo-{name} role={role} key_id={rec.get('id')}")
+
 
 def ensure_agent() -> dict:
     stage(1, "Register logistics agent")
@@ -249,10 +266,12 @@ def run_scenario(label: str, agent_id: str, shipment: dict, budget_usd: float, d
               f"(budget ${budget_usd:,.0f})")
 
         stage(6, f"[{label}] Human decision: {decision.upper()}")
-        call("POST", f"/approvals/{ap['id']}/{decision}", {
-            "decided_by": "demo-operator",
+        # The decision is attributed to the authenticated approver, not to a
+        # name in the request body.
+        decided = call("POST", f"/approvals/{ap['id']}/{decision}", {
             "note": f"demo {label}: {'within' if decision == 'approve' else 'over'} budget"
-        }, role="approver")
+        }, as_="approver")
+        print(f"  decided by: {decided.get('decided_by')}")
         # Resume the paused pipeline: execute again now that the approval is decided.
         call("POST", f"/tasks/{task_id}/execute", {})
         task = wait_for_status(task_id, "completed", "failed", "denied")
@@ -276,6 +295,7 @@ def run_scenario(label: str, agent_id: str, shipment: dict, budget_usd: float, d
 
 def main() -> None:
     print(f"Agent Control Plane demo  api={API}  tenant={TENANT}")
+    provision_identities()
     agent = ensure_agent()
     ensure_tools(agent["id"])
 

@@ -5,18 +5,38 @@ namespace: agent-control-plane
 
 resources:
   - namespace.yaml
+  - configmap.yaml
   - postgres-statefulset.yaml
+  - checkpoints-pvc.yaml
+  - migrate-job.yaml
   - api-deployment.yaml
+  - worker-deployment.yaml
   - api-service.yaml
+  - network-policy.yaml
+  - pdb.yaml
+  - backup-cronjob.yaml
 
-commonLabels:
-  app.kubernetes.io/name: agent-control-plane
-  app.kubernetes.io/managed-by: kustomize
+# The Rego the OPA sidecars enforce: the same files the tests run against.
+configMapGenerator:
+  - name: acp-opa-policies
+    files:
+      - booking.rego=../../integrations/opa/policies/booking.rego
 
-# Secrets (DATABASE_URL, ACP_API_KEY, POSTGRES_PASSWORD) must exist as the
-# `acp-secrets` Secret in the target namespace before applying:
-#   kubectl create secret generic acp-secrets \
-#     --namespace agent-control-plane \
-#     --from-literal=DATABASE_URL='postgresql+psycopg://acp:...@acp-postgres:5432/acp' \
-#     --from-literal=POSTGRES_PASSWORD='...' \
-#     --from-literal=ACP_API_KEY='...'
+labels:
+  - pairs:
+      app.kubernetes.io/name: agent-control-plane
+      app.kubernetes.io/managed-by: kustomize
+
+# Build with: kubectl kustomize --load-restrictor=LoadRestrictionsNone infrastructure/kubernetes
+# (the policy file lives outside this directory).
+#
+# The `acp-secrets` Secret must exist first. Prefer your secret manager
+# (External Secrets, CSI driver) over `kubectl create secret`:
+#   DATABASE_URL                    owner role  (migrate job, worker)
+#   DATABASE_URL_APP                acp_app role (API) — see infrastructure/postgres/roles.sql
+#   POSTGRES_PASSWORD               bundled Postgres only
+#   ACP_API_KEY                     bootstrap key (disabled by default in configmap.yaml)
+#   ACP_LEDGER_SIGNING_KEY_B64      base64 32 random bytes
+#   ACP_DELEGATION_SIGNING_KEY_B64  base64 32 random bytes
+#   ACP_DATA_ENCRYPTION_KEY_B64     base64 32 random bytes
+# Optional keys: ACP_LEDGER_VERIFY_KEYS_B64, ACP_OPA_TOKEN, REDIS_URL

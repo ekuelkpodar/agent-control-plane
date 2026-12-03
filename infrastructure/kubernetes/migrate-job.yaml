@@ -1,0 +1,40 @@
+# Schema migration + database guards. Run (and wait for) this before rolling
+# the API/worker:  kubectl -n agent-control-plane wait --for=condition=complete job/acp-migrate
+# Afterwards apply infrastructure/postgres/roles.sql once as a superuser.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: acp-migrate
+  namespace: agent-control-plane
+  labels:
+    app.kubernetes.io/component: migrate
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: ghcr.io/ekuelkpodar/agent-control-plane:0.2.0
+          command: ["alembic", "upgrade", "head"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: acp-secrets
+                  key: DATABASE_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

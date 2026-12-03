@@ -1,0 +1,70 @@
+# Nightly logical backup for the bundled dev/test Postgres. With a managed
+# Postgres use its point-in-time recovery instead and delete this file.
+# Restores must be followed by `acp-audit-verify` against the external
+# checkpoints: a restore that rolls the ledger back is detected there.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: acp-backups
+  namespace: agent-control-plane
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: acp-postgres-backup
+  namespace: agent-control-plane
+spec:
+  schedule: "17 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 70
+            fsGroup: 70
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pg-dump
+              image: postgres:16-alpine
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  f=/backups/acp-$(date -u +%Y%m%dT%H%M%SZ).dump
+                  pg_dump -h acp-postgres -U acp -d acp -Fc -f "$f"
+                  sha256sum "$f" > "$f.sha256"
+                  find /backups -name 'acp-*.dump*' -mtime +14 -delete
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: acp-secrets
+                      key: POSTGRES_PASSWORD
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: acp-backups
