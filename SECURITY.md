@@ -27,28 +27,57 @@ security boundary**: every property below is enforced by the control plane.
 | Tamper-evident audit | Per-tenant hash chain with gapless sequence numbers, Ed25519 signatures with key IDs, a signed chain head, append-only database triggers, and signed checkpoints published outside the database. Offline verifier: `acp-audit-verify`. | `tests/unit/test_audit.py`, `tests/integration/test_postgres.py` |
 | Audit evidence is confidential and erasable | Full payloads are envelope-encrypted with a per-tenant key in a separate store; the chain holds redacted data and a digest, so erasure does not break verification. Legal hold blocks erasure. | `tests/unit/test_audit.py` |
 | Registry integrity | Agent and tool definitions are sealed with a signature that is verified before every invocation. | `tests/security/test_governance_hardening.py` |
-| Credential brokering | Agents never see secrets; the broker (Vault KV v2) attaches them server-side per call. | `tests/unit/test_services.py` |
+| Credential brokering | Agents never see secrets; the broker (Vault KV v2, or a dynamic secret) attaches them server-side per call. | `tests/unit/test_services.py` |
 | Emergency stop | Global, tenant and agent kill switches checked before every tool call. | `tests/security/test_governance_hardening.py` |
 | Unsafe configuration is refused | `ACP_ENVIRONMENT=production` will not start with a default key, SQLite, ephemeral signing keys, no OPA, the env secret broker, no checkpoint sink, or a database role that bypasses RLS. | `tests/security/test_identity.py` |
 
-## What is NOT provided
+## Added in 0.3
 
-- **No third-party security assessment or certification** (pen test, SOC 2,
-  ISO 27001) has been performed. Commission one before regulated production use.
-- **Keys are read from the environment**, not from a KMS/HSM. `Ed25519Signer`
-  is the seam for an adapter; none ships.
-- **Checkpoints carry no trusted timestamp** (RFC 3161). Their value depends on
-  the sink being storage the database administrators cannot rewrite.
-- **Sandboxing**: the local tool runtime is unprivileged but not isolated in a
-  microVM. Run untrusted tools behind gVisor/Firecracker-class isolation.
-- **Failed-auth throttling is per process**, not shared across replicas. Put a
-  rate limiter at the ingress as well.
-- **No SAML or SCIM**; human SSO is OIDC only. No FIPS-validated build, no
-  data-residency controls, no workload identity (SPIFFE).
-- **Vault support is KV v2 static secrets**; no dynamic secrets or leases.
-- **Mid-run step approvals** are bound to the task and step rather than to a
-  hash of the step's arguments (plan approvals and direct invocations are bound
-  to the action hash).
+| Property | Mechanism | Tests |
+|---|---|---|
+| Keys outside the service | `ACP_SIGNER_BACKEND=vault-transit`: ledger, seal and token signatures are made by Vault Transit; data keys are wrapped by Vault. Ed25519 or ECDSA P-256. | `tests/unit/test_crypto.py`, `tests/integration/test_vault_real.py` |
+| Trusted time on checkpoints | RFC 3161 tokens from a pinned timestamp authority, verified offline by `acp-audit-verify`. | `tests/unit/test_timestamp.py` |
+| Sealed and shadow policy | Tenant policy bundles are sealed; a candidate bundle (or a second OPA) is evaluated without being enforced and divergences are reported. | `tests/security/test_operational_hardening.py` |
+| Approval delegation and escalation | Time-boxed, risk-capped delegation of approval authority; unanswered approvals are escalated. | same |
+| Step approvals bind to the action | A mid-run approval carries the hash of the step's tool and arguments. | same |
+| Denials are never lost | If the ledger cannot be written while denying a request, the record goes to a local spool and is replayed. | same |
+| Shared login throttle | Failed authentications are counted in the database across replicas. | same, `tests/integration/test_postgres.py` |
+| One-call dynamic credentials | Vault mints a credential for a single tool call and the lease is revoked when it returns. | `tests/integration/test_vault_real.py` |
+| Tool egress and isolation | HTTP tools reach only allow-listed hosts (no private addresses, no redirects); code tools run in a subprocess with no inherited environment, resource limits and no network. | `tests/security/test_tool_runtime.py` |
+| Model inventory, residency, drift | Agents run only on models approved by a second person; tenants pinned to a region are refused elsewhere; behavioural drift is recorded. | `tests/security/test_models_residency.py` |
+| SAML and SCIM | Signed-assertion SSO against pinned certificates; SCIM provisioning; deprovisioning revokes access at once. | `tests/security/test_sso_scim.py` |
+| Mutual TLS | The API listener can require client certificates; OPA and Vault clients present theirs. | `tests/security/test_mtls.py` |
+
+## Limits you should know about
+
+- **No third-party security assessment or certification** (penetration test,
+  SOC 2, ISO 27001) has been performed, and the control mapping has not been
+  reviewed by an auditor. Only you can commission these.
+  `docs/security/assessment-readiness.md` lists what an assessor will need.
+- **SAML** was tested against this repository's own test identity provider and
+  hostile variants of its messages, not against a commercial IdP. It accepts
+  IdP-initiated responses only and no encrypted assertions. Have it reviewed
+  before relying on it; OIDC remains the better-trodden path.
+- **Trusted timestamps** are trusted by pinning the authority's certificate.
+  There is no revocation checking of that certificate.
+- **Tool sandbox** is process-level (separate process, empty environment,
+  rlimits, network namespace). It is not a microVM. For untrusted code set a
+  sandboxed `runtimeClassName` (gVisor, Kata) as well.
+- **HTTP tool egress** checks the resolved address before connecting; a DNS
+  answer that changes between check and connect is not defended in-process.
+  Keep the network policy as the backstop.
+- **Redaction** of free text is pattern-based and best effort. Use strict mode
+  (allow-list) for the plaintext event log, mark sensitive fields with
+  `x-sensitive`, and plug a detector in for your data types.
+- **FIPS**: a FIPS image and an approved-algorithm path exist; nothing has been
+  run on a FIPS-mode host or assessed. See `docs/deployment/fips.md`.
+- **Residency** is enforced at the control plane (which deployment serves a
+  tenant, which models and HTTP tools it may use). Where your database and
+  backups physically live is your infrastructure's job.
+- **Drift monitoring** watches behaviour (tool use, denial and failure rates),
+  not output quality.
+- **No workload identity (SPIFFE)**, no SCIM bulk or complex filters, no
+  SP-initiated SAML.
 
 See `docs/compliance/control-mapping.md` for the split between what the
 software enforces and what the operator must do, and

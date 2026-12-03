@@ -172,7 +172,7 @@ jobs:
         run: |
           helm install acp infrastructure/helm/agent-control-plane -n acp \
             --set bootstrapKeyEnabled=true --set vault.addr=http://vault.invalid:8200 \
-            --set config.ACP_REQUIRE_MODEL_APPROVAL=false --timeout 5m
+            --timeout 5m
           # First install: the database roles, once the migration hook has run.
           until kubectl -n acp exec postgres -- pg_isready -U acp_owner -d acp; do sleep 2; done
           kubectl -n acp exec -i postgres -- psql -v ON_ERROR_STOP=1 -U acp_owner -d acp \

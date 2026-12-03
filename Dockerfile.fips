@@ -28,18 +28,18 @@ COPY src/ ./src/
 RUN pip install --prefix=/install --no-warn-script-location --require-hashes \
         --no-binary cryptography -r requirements.lock \
     && pip install --prefix=/install --no-warn-script-location --no-deps . \
-    && rm -rf /install/lib/python3.12/site-packages/psycopg_binary* \
-              /install/lib/python3.12/site-packages/nacl \
-              /install/lib/python3.12/site-packages/PyNaCl* \
-              /install/lib/python3.12/site-packages/pynacl*
+    && find /install -maxdepth 4 \( -name 'psycopg_binary*' -o -name 'nacl' \
+            -o -iname 'pynacl*' \) -prune -exec rm -rf {} +
 
 FROM registry.access.redhat.com/ubi9/python-312:latest AS runtime
 
 USER 0
-RUN dnf install -y --setopt=tsflags=nodocs libpq openssl \
+RUN dnf upgrade -y --setopt=tsflags=nodocs \
+    && dnf install -y --setopt=tsflags=nodocs libpq openssl \
     && dnf clean all \
     && useradd --uid 10001 --create-home acp
-COPY --from=builder /install /opt/app-root
+# Pure-Python packages install under lib, compiled ones under lib64.
+COPY --from=builder /install /opt/acp
 COPY src/ /app/src/
 COPY apps/ /app/apps/
 COPY alembic/ /app/alembic/
@@ -48,7 +48,8 @@ COPY integrations/opa/policies/ /app/policies/
 COPY infrastructure/postgres/ /app/infrastructure/postgres/
 
 WORKDIR /app
-ENV PYTHONPATH=/app/src:/app/apps \
+ENV PYTHONPATH=/app/src:/app/apps:/opt/acp/lib/python3.12/site-packages:/opt/acp/lib64/python3.12/site-packages \
+    PATH=/opt/acp/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     ACP_HOST=0.0.0.0 ACP_PORT=8000 \

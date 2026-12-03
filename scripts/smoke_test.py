@@ -4,9 +4,9 @@
     scripts/smoke_test.py https://acp.example.internal <bootstrap-or-platform-admin-key>
 
 Uses only the standard library. It creates a throwaway tenant, then checks
-that: unauthenticated calls are refused; the creator of an agent cannot
-validate it and a second person can; a governed task runs end to end; and the
-audit ledger verifies. Exit status 0 only if every check passes.
+that: unauthenticated calls are refused; a model and an agent each need a
+second person's sign-off; a governed task runs end to end; and the audit
+ledger verifies. Exit status 0 only if every check passes.
 """
 
 from __future__ import annotations
@@ -77,6 +77,18 @@ def main() -> int:
         "name": "smoke-agent", "capabilities": ["quote"], "tool_ids": [tool.get("id")]})
     check("agent registered", status == 201, agent)
     agent_id = agent.get("id")
+
+    # Production only runs agents on models a second person has approved.
+    status, model = call("POST", "/api/v1/models", alice, {
+        "provider": "mock", "name": "mock-llm-1", "version": "1", "purpose": "smoke test",
+        "risk_tier": "low"})
+    check("model registered in the inventory", status == 201, model)
+    status, body = call("POST", f"/api/v1/models/{model.get('id')}/approve", alice,
+                        {"validation": {"note": "self"}})
+    check("registrant cannot approve their own model", status == 403, body)
+    status, body = call("POST", f"/api/v1/models/{model.get('id')}/approve", bob,
+                        {"validation": {"note": "smoke"}})
+    check("second person approves the model", status == 200, body)
 
     status, body = call("POST", f"/api/v1/agents/{agent_id}/validate", alice, {"note": "self"})
     check("creator cannot validate their own agent", status == 403, body)

@@ -27,7 +27,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/usr/local/bin:$PATH"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Security updates published since the base image was built are applied here;
+# the image scan in CI fails the build when a fixable one is left.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
         libpq5 wget \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 acp

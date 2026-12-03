@@ -11,7 +11,7 @@ description = "Reviewed false positives"
 # Secret key (for example a secretKeyRef, or an empty assignment followed by
 # the next variable in .env.example), never a value.
 regexes = [
-  '''^(ACP|DATABASE|REDIS|POSTGRES|VAULT|OPA)_[A-Z0-9_]+$''',
+  '''^(ACP|DATABASE|REDIS|POSTGRES|VAULT|OPA)_[A-Z0-9_]+=?$''',
 ]
 # A database dump produced by the 0.1 release, used to test the upgrade tool.
 # Its hashes and signatures were made with a throwaway key (bytes 0..31).
