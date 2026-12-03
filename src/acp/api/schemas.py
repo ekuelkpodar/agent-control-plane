@@ -18,6 +18,10 @@ class AgentCreate(BaseModel):
     model_config_: dict[str, Any] = Field(default_factory=dict, alias="model_config")
     tool_ids: list[str] = Field(default_factory=list)
     system_instructions: str = ""
+    # Highest tool risk class this agent may ever invoke (low|medium|high|critical).
+    max_risk_level: str = Field(default="high", pattern="^(low|medium|high|critical)$")
+    # Inventory record: owner, business_purpose, risk_tier, data_classes, ...
+    governance: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentUpdate(BaseModel):
@@ -29,10 +33,16 @@ class AgentUpdate(BaseModel):
     model_config_: dict[str, Any] | None = Field(default=None, alias="model_config")
     tool_ids: list[str] | None = None
     system_instructions: str | None = None
+    max_risk_level: str | None = Field(default=None, pattern="^(low|medium|high|critical)$")
+    governance: dict[str, Any] | None = None
 
 
 class AgentActivate(BaseModel):
     version: int | None = None
+
+
+class AgentValidate(BaseModel):
+    note: str = ""
 
 
 # ---------------------------------------------------------------- tasks
@@ -61,12 +71,42 @@ class ToolInvoke(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
     task_id: str | None = None
     agent_id: str | None = None  # required when task_id is not given
+    # An approved approval for exactly this call (same tool, agent and args).
+    approval_id: str | None = None
 
 
 # ---------------------------------------------------------------- approvals
 class ApprovalDecide(BaseModel):
-    decided_by: str
+    # The approver is the authenticated caller. A client-supplied name is
+    # accepted for backward compatibility and ignored.
+    decided_by: str | None = None
     note: str | None = None
+
+
+# ---------------------------------------------------------------- admin
+class ApiKeyCreate(BaseModel):
+    principal: str
+    role: str
+    description: str = ""
+    ttl_days: int | None = None
+    tenant_id: str | None = None  # platform_admin only; defaults to the caller's tenant
+
+
+class PolicyPut(BaseModel):
+    name: str = "tenant-policy"
+    content: dict[str, Any]
+
+
+class KillSwitch(BaseModel):
+    scope: str  # global | tenant | agent
+    engaged: bool
+    agent_id: str | None = None
+    reason: str = ""
+
+
+class LegalHold(BaseModel):
+    engaged: bool
+    reason: str = ""
 
 
 # ---------------------------------------------------------------- budgets / cost

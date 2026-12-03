@@ -3,8 +3,8 @@
 SecretBroker interface: issue / lease / revoke / rotate.
 - EnvSecretBroker: dev adapter. Reads from environment, holds values ONLY in
   memory under a lease, and WARNS LOUDLY that it is not production.
-- VaultSecretBroker: stub adapter for HashiCorp Vault (dynamic secrets).
-  Raises NotImplementedError until wired; documents the intended integration.
+- VaultSecretBroker: HashiCorp Vault KV v2 adapter (read at call time).
+- NullSecretBroker: no brokered credentials.
 """
 
 from __future__ import annotations
@@ -83,25 +83,95 @@ class EnvSecretBroker:
         return bool(lease and not lease.revoked and lease.expires_at > time.time())
 
 
-class VaultSecretBroker:
-    """STUB: HashiCorp Vault adapter (dynamic secrets, SPIFFE auth).
+class NullSecretBroker:
+    """No credentials are brokered (tools authenticate some other way, e.g.
+    workload identity at the tool gateway)."""
 
-    Intended integration: hvac client, Vault dynamic-secret roles per tool,
-    5-minute leases, immediate revocation. Not wired in the MVP — the
-    interface boundary is the architecture; this adapter is the V1 step.
+    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300, tool_name: str = "") -> dict:
+        return {"lease_id": new_id(), "expires_at": time.time() + ttl_seconds, "_credential": ""}
+
+    def revoke(self, lease_id: str) -> None:
+        return None
+
+    def rotate(self, tool_id: str) -> None:
+        return None
+
+
+class VaultSecretBroker:
+    """HashiCorp Vault broker (KV v2 over the HTTP API).
+
+    Reads ``<mount>/data/<prefix>/<tenant_id>/<tool name>`` at call time, so a
+    secret rotated in Vault is picked up on the next invocation and nothing is
+    cached in the control plane beyond the lifetime of one tool call. The
+    Vault policy for the control plane's token should grant read on
+    ``<mount>/data/<prefix>/*`` only.
+
+    A missing secret yields an empty credential (the tool needs none); any
+    other Vault error raises, which fails the tool call closed.
+
+    Not implemented here: Vault dynamic secret engines (database, cloud IAM)
+    and Kubernetes/SPIFFE auth. Supply the token via ACP_VAULT_TOKEN or
+    ACP_VAULT_TOKEN_FILE (e.g. a Vault Agent sink).
     """
 
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "VaultSecretBroker is a documented stub for V1. "
-            "Use EnvSecretBroker for dev (it warns loudly)."
-        )
+    def __init__(self, addr: str, token: str | None = None, token_file: str | None = None,
+                 mount: str = "secret", prefix: str = "acp/tools", client=None):
+        import httpx
 
-    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300) -> dict:  # pragma: no cover
-        raise NotImplementedError
+        if not addr:
+            raise ValueError("Vault broker requires ACP_VAULT_ADDR")
+        if not (token or token_file):
+            raise ValueError("Vault broker requires ACP_VAULT_TOKEN or ACP_VAULT_TOKEN_FILE")
+        self._addr = addr.rstrip("/")
+        self._token = token
+        self._token_file = token_file
+        self._mount = mount.strip("/")
+        self._prefix = prefix.strip("/")
+        self._client = client or httpx.Client(timeout=5.0)
+        self._leases: dict[str, Lease] = {}
 
-    def revoke(self, lease_id: str) -> None:  # pragma: no cover
-        raise NotImplementedError
+    def _current_token(self) -> str:
+        if self._token_file:
+            with open(self._token_file, encoding="utf-8") as fh:
+                return fh.read().strip()
+        return self._token or ""
 
-    def rotate(self, tool_id: str) -> None:  # pragma: no cover
-        raise NotImplementedError
+    def issue(self, tenant_id: str, tool_id: str, ttl_seconds: int = 300, tool_name: str = "") -> dict:
+        name = (tool_name or tool_id).replace("/", "_")
+        url = f"{self._addr}/v1/{self._mount}/data/{self._prefix}/{tenant_id}/{name}"
+        resp = self._client.get(url, headers={"X-Vault-Token": self._current_token()})
+        if resp.status_code == 404:
+            value = ""
+        else:
+            resp.raise_for_status()
+            data = (resp.json().get("data") or {}).get("data") or {}
+            value = str(data.get("credential") or data.get("value") or "")
+        lease = Lease(lease_id=new_id(), tenant_id=tenant_id, tool_id=tool_id,
+                      issued_at=time.time(), expires_at=time.time() + ttl_seconds,
+                      _credential=value)
+        self._leases[lease.lease_id] = lease
+        return {"lease_id": lease.lease_id, "expires_at": lease.expires_at, "_credential": value}
+
+    def revoke(self, lease_id: str) -> None:
+        self._leases.pop(lease_id, None)
+
+    def rotate(self, tool_id: str) -> None:
+        for lease_id in [k for k, v in self._leases.items() if v.tool_id == tool_id]:
+            self._leases.pop(lease_id, None)
+
+    def lease_valid(self, lease_id: str) -> bool:
+        lease = self._leases.get(lease_id)
+        return bool(lease and lease.expires_at > time.time())
+
+
+def build_secret_broker(settings):
+    kind = (settings.secret_broker or "env").lower()
+    if kind == "vault":
+        return VaultSecretBroker(settings.vault_addr, settings.vault_token,
+                                 settings.vault_token_file, settings.vault_kv_mount,
+                                 settings.vault_path_prefix)
+    if kind == "none":
+        return NullSecretBroker()
+    if kind == "env":
+        return EnvSecretBroker()
+    raise ValueError(f"unknown ACP_SECRET_BROKER: {settings.secret_broker!r}")

@@ -23,13 +23,33 @@ def app_client(tmp_path):
     client.close()
 
 
+def bootstrap_headers(tenant: str = "tenant-a") -> dict:
+    """The bootstrap credential: platform_admin, may address any tenant."""
+    return {"Authorization": f"Bearer {API_KEY}", "X-Tenant-ID": tenant}
+
+
 @pytest.fixture()
-def H():
-    def _headers(tenant: str = "tenant-a", key: str = API_KEY, role: str | None = None):
-        h = {"Authorization": f"Bearer {key}", "X-Tenant-ID": tenant}
-        if role:
-            h["X-Role"] = role
-        return h
+def H(app_client):
+    """Headers for an authenticated principal. Each (tenant, role, principal)
+    gets its own API key, minted through the bootstrap credential. Passing
+    ``key=`` sends that raw credential instead (for negative tests)."""
+    client, _app = app_client
+    cache: dict[tuple, str] = {}
+
+    def _headers(tenant: str = "tenant-a", key: str | None = None,
+                 role: str | None = None, principal: str | None = None):
+        if key is not None:
+            return {"Authorization": f"Bearer {key}", "X-Tenant-ID": tenant}
+        role = role or "tenant_admin"
+        principal = principal or f"{role}@{tenant}"
+        ck = (tenant, role, principal)
+        if ck not in cache:
+            r = client.post("/api/v1/api-keys", headers=bootstrap_headers(tenant),
+                            json={"principal": principal, "role": role})
+            assert r.status_code == 201, r.text
+            cache[ck] = r.json()["api_key"]
+        return {"Authorization": f"Bearer {cache[ck]}"}
+
     return _headers
 
 

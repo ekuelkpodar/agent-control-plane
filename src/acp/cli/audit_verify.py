@@ -1,0 +1,68 @@
+"""Offline audit verification: ``acp-audit-verify``.
+
+Verifies an exported ledger without access to the service or its database.
+
+    acp-audit-verify export.jsonl --keys keys.json [--checkpoints cp.jsonl ...]
+
+* ``export.jsonl``: the body of ``GET /api/v1/audit/export``.
+* ``keys.json``: the body of ``GET /api/v1/audit/keys`` (obtain it through a
+  channel you trust; it is what anchors the signatures).
+* ``--checkpoints``: checkpoint files written to external storage. Supplying
+  them detects truncation or rollback that also replaced the exported head.
+
+Exit status 0 when the chain verifies, 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from acp.core.crypto import KeyRing
+from acp.governance.audit import verify_chain
+
+
+def _read_jsonl(path: str) -> list[dict]:
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def run(export_path: str, keys_path: str, checkpoint_paths: list[str]) -> dict:
+    with open(keys_path, encoding="utf-8") as fh:
+        keys = json.load(fh)
+    keyring = KeyRing(list((keys.get("keys") or keys).values()))
+    entries, heads = [], {}
+    for rec in _read_jsonl(export_path):
+        kind = rec.pop("type", "entry")
+        if kind == "head":
+            if rec.get("tenant_id"):
+                heads[rec["tenant_id"]] = rec
+        else:
+            entries.append(rec)
+    entries.sort(key=lambda e: e["seq"])
+    checkpoints = [cp for p in checkpoint_paths for cp in _read_jsonl(p)]
+    tenants = {e["tenant_id"] for e in entries} | set(heads)
+    checkpoints = [cp for cp in checkpoints if cp.get("tenant_id") in tenants]
+    out = verify_chain(entries, keyring, heads=heads or None, checkpoints=checkpoints)
+    out["head_checked"] = bool(heads)
+    out["checkpoints_checked"] = len(checkpoints)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="acp-audit-verify", description=__doc__.split("\n\n")[0])
+    ap.add_argument("export")
+    ap.add_argument("--keys", required=True)
+    ap.add_argument("--checkpoints", nargs="*", default=[])
+    args = ap.parse_args(argv)
+    result = run(args.export, args.keys, args.checkpoints)
+    print(json.dumps(result, indent=2))
+    if result["ok"] and not result["head_checked"] and not result["checkpoints_checked"]:
+        print("warning: no chain head or checkpoint supplied; truncation cannot be ruled out",
+              file=sys.stderr)
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

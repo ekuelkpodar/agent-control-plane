@@ -1,4 +1,4 @@
-"""Approvals (HITL) endpoints."""
+"""Approvals (HITL) endpoints. The approver is always the authenticated caller."""
 
 from __future__ import annotations
 
@@ -6,35 +6,23 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from acp.api.deps import get_container, get_session, get_tenant
-from acp.api.routers._common import http_error
+from acp.api.deps import get_container, get_session, require
+from acp.api.routers._common import actor_of, http_error
 from acp.api.schemas import ApprovalDecide
 from acp.core.container import AppContainer
 from acp.core.errors import PolicyDenied
 from acp.core.tenant import TenantContext
 from acp.db.models import Approval
 from acp.governance import approvals as approval_svc
-from acp.governance.permissions import role_allows
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
-
-
-def _require_decide(tenant: TenantContext, container: AppContainer, session: Session) -> None:
-    """RBAC: only approval-capable roles may decide. Denials are audited."""
-    if not role_allows(tenant.role, "approvals.decide"):
-        container.audit_ledger.append(
-            session, tenant_id=tenant.tenant_id, event_type="PermissionDenied",
-            actor={"type": "api", "principal": tenant.principal, "role": tenant.role},
-            action="approval.decide", inputs={"role": tenant.role}, result="denied")
-        session.commit()
-        raise PolicyDenied(f"role {tenant.role!r} may not decide approvals")
 
 
 @router.get("")
 def list_approvals(status: str | None = Query(default=None),
                    task_id: str | None = Query(default=None),
                    session: Session = Depends(get_session),
-                   tenant: TenantContext = Depends(get_tenant)):
+                   tenant: TenantContext = Depends(require("approvals.read"))):
     """List approvals. Filters: ?status=requested (default view for approvers),
     ?task_id=<id> (per-task approvals)."""
     approval_svc.sweep_expired(session, tenant.tenant_id)  # timeout == DENY surfaces here
@@ -48,43 +36,61 @@ def list_approvals(status: str | None = Query(default=None),
     return {"items": [approval_svc.to_dict(a) for a in rows]}
 
 
-@router.post("/{approval_id}/approve")
-def approve(approval_id: str, body: ApprovalDecide,
-            session: Session = Depends(get_session),
-            tenant: TenantContext = Depends(get_tenant),
-            container: AppContainer = Depends(get_container)):
-    _require_decide(tenant, container, session)
+@router.get("/{approval_id}")
+def get_approval(approval_id: str, session: Session = Depends(get_session),
+                 tenant: TenantContext = Depends(require("approvals.read"))):
+    """The evidence an approver decides on: the exact action, risk and policy reasons."""
     try:
-        row = approval_svc.decide(session, tenant_id=tenant.tenant_id,
-                                  approval_id=approval_id, approve=True,
-                                  decided_by=body.decided_by, note=body.note)
+        row = approval_svc.get_approval(session, tenant.tenant_id, approval_id)
+        return {**approval_svc.to_dict(row), "action_detail": row.action_detail}
+    except Exception as exc:
+        raise http_error(exc) from exc
+
+
+def _decide(approval_id: str, body: ApprovalDecide, approve: bool, session: Session,
+            tenant: TenantContext, container: AppContainer):
+    try:
+        try:
+            row = approval_svc.decide(
+                session, tenant_id=tenant.tenant_id, approval_id=approval_id, approve=approve,
+                decided_by=tenant.principal, note=body.note, role=tenant.role,
+                auth_method=tenant.auth_method,
+                allow_self_approval=container.settings.allow_self_approval)
+        except PolicyDenied as exc:
+            container.audit_ledger.append(
+                session, tenant_id=tenant.tenant_id, event_type="PermissionDenied",
+                actor=actor_of(tenant), action="approval.decide",
+                inputs={"approval_id": approval_id, "reason": exc.reason}, result="denied")
+            session.commit()
+            raise
+        final = row.status in ("approved", "rejected")
+        event = ("ApprovalGranted" if row.status == "approved" else
+                 "ApprovalRejected" if row.status == "rejected" else "ApprovalRecorded")
         container.audit_ledger.append(
-            session, tenant_id=tenant.tenant_id, task_id=row.task_id, event_type="ApprovalGranted",
-            actor={"type": "human", "principal": body.decided_by},
-            action="approval.decide", inputs={"approval_id": approval_id},
-            result="approved")
+            session, tenant_id=tenant.tenant_id, task_id=row.task_id, event_type=event,
+            actor={**actor_of(tenant), "type": "human"}, action="approval.decide",
+            inputs={"approval_id": approval_id, "action_hash": row.action_hash,
+                    "decision": "approve" if approve else "reject", "note": body.note,
+                    "approvals_received": sum(1 for d in row.decisions if d["decision"] == "approve"),
+                    "required_approvals": row.required_approvals},
+            result=row.status if final else "pending_more_approvals")
         session.commit()
         return approval_svc.to_dict(row)
     except Exception as exc:
         raise http_error(exc) from exc
+
+
+@router.post("/{approval_id}/approve")
+def approve(approval_id: str, body: ApprovalDecide,
+            session: Session = Depends(get_session),
+            tenant: TenantContext = Depends(require("approvals.decide")),
+            container: AppContainer = Depends(get_container)):
+    return _decide(approval_id, body, True, session, tenant, container)
 
 
 @router.post("/{approval_id}/reject")
 def reject(approval_id: str, body: ApprovalDecide,
            session: Session = Depends(get_session),
-           tenant: TenantContext = Depends(get_tenant),
+           tenant: TenantContext = Depends(require("approvals.decide")),
            container: AppContainer = Depends(get_container)):
-    _require_decide(tenant, container, session)
-    try:
-        row = approval_svc.decide(session, tenant_id=tenant.tenant_id,
-                                  approval_id=approval_id, approve=False,
-                                  decided_by=body.decided_by, note=body.note)
-        container.audit_ledger.append(
-            session, tenant_id=tenant.tenant_id, task_id=row.task_id, event_type="ApprovalRejected",
-            actor={"type": "human", "principal": body.decided_by},
-            action="approval.decide", inputs={"approval_id": approval_id},
-            result="rejected")
-        session.commit()
-        return approval_svc.to_dict(row)
-    except Exception as exc:
-        raise http_error(exc) from exc
+    return _decide(approval_id, body, False, session, tenant, container)

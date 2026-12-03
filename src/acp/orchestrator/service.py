@@ -34,12 +34,13 @@ from acp.core.errors import (
     PolicyDenied,
     SecurityViolation,
 )
-from acp.core.utils import new_id, utcnow
+from acp.core.utils import new_id, sensitive_fields, sha256_hex, utcnow
 from acp.cost import check_budget, record_cost, total_cost
 from acp.db.models import Approval as ApprovalRow
 from acp.db.models import Delegation, Task, TaskStep, Tool
 from acp.events import record_event
 from acp.governance import approvals as approval_svc
+from acp.governance import killswitch
 from acp.governance.permissions import check_abac
 from acp.models import build_provider
 from acp.observability import correlation_ctx
@@ -68,12 +69,55 @@ def _tenant_policy(session: Session, tenant_id: str) -> dict:
 def _audit(container, session: Session, *, tenant_id: str, task_id: str | None = None,
            event_type: str, actor: dict,
            action: str, inputs=None, policy=None, risk=None,
-           delegation_chain: list | None = None, result: str = ""):
+           delegation_chain: list | None = None, result: str = "",
+           context: dict | None = None, sensitive_keys=frozenset()):
     return container.audit_ledger.append(
         session, tenant_id=tenant_id, task_id=task_id, event_type=event_type, actor=actor, action=action,
         inputs=inputs, policy=policy, risk=risk,
         delegation_chain=delegation_chain or [], result=result,
+        context=context, sensitive_keys=sensitive_keys,
     )
+
+
+def tool_action(tool_id: str, agent_id: str, args: dict) -> dict:
+    """The artifact a tool-call approval is bound to."""
+    return {"tool_id": tool_id, "agent_id": agent_id, "args": args}
+
+
+def plan_action(plan: dict, agent_id: str | None) -> dict:
+    """The artifact a plan approval is bound to."""
+    return {"plan": plan, "agent_id": agent_id}
+
+
+def mint_delegation(session: Session, container, *, tenant_id: str, subject: str,
+                    agent_id: str, task_id: str | None, scope_tools: list[str],
+                    ttl_seconds: int = 600) -> dict:
+    """Issue a delegation token and record it, so it can be revoked for every
+    replica (validation checks the record)."""
+    from datetime import timedelta
+
+    audience = container.delegation_issuer.AUDIENCE
+    delegation = container.delegation_issuer.issue(
+        tenant_id=tenant_id, subject=subject, actor_agent_id=agent_id, task_id=task_id,
+        scope_tools=scope_tools, audience=audience, ttl_seconds=ttl_seconds)
+    session.add(Delegation(
+        id=new_id(), tenant_id=tenant_id, jti=delegation["jti"], subject=subject,
+        actor_agent_id=agent_id, task_id=task_id, scope_tools=sorted(set(scope_tools)),
+        audience=audience, expires_at=utcnow() + timedelta(seconds=ttl_seconds)))
+    session.flush()
+    return delegation
+
+
+def _validate_args(tool: dict, args: dict) -> list[str]:
+    """Arguments must satisfy the tool's registered JSON schema."""
+    schema = tool.get("schema") or {}
+    if not schema:
+        return []
+    import jsonschema
+
+    validator = jsonschema.Draft202012Validator(schema)
+    return [f"args{''.join(f'[{p!r}]' for p in e.path)}: {e.message}"
+            for e in list(validator.iter_errors(args))[:5]]
 
 
 def _emit(container, session: Session, *, tenant_id: str, event_type: str,
@@ -86,7 +130,7 @@ def _emit(container, session: Session, *, tenant_id: str, event_type: str,
 
 
 def _actor(principal: str, agent_id: str | None = None) -> dict:
-    return {"type": "api", "principal": principal, "agent_id": agent_id}
+    return {"type": "principal", "principal": principal, "agent_id": agent_id}
 
 
 def _tool_dict(row: Tool) -> dict:
@@ -148,7 +192,7 @@ def create_task(session: Session, container, *, tenant_id: str, goal: str,
         task = Task(
             id=new_id(), tenant_id=tenant_id, goal=goal, input=task_input or {},
             agent_id=agent_id, status="created", budget_limit=budget_limit,
-            correlation_id=correlation_ctx.get(),
+            correlation_id=correlation_ctx.get(), created_by=principal,
         )
         session.add(task)
         if budget_limit is not None:
@@ -196,6 +240,8 @@ def task_to_dict(session: Session, task: Task) -> dict:
         "risk_assessment": task.risk_assessment, "cost_estimate": task.cost_estimate,
         "cost_incurred": round(task.cost_incurred, 4), "budget_limit": task.budget_limit,
         "error": task.error, "correlation_id": task.correlation_id,
+        "created_by": task.created_by,
+        "queued": task.queued_at is not None,
         "approvals": [approval_svc.to_dict(a) for a in approvals],
         "created_at": task.created_at.isoformat(), "updated_at": task.updated_at.isoformat(),
     }
@@ -214,8 +260,8 @@ def cancel_task(session: Session, container, *, tenant_id: str, task_id: str, pr
             ).scalars().all()
             for d in rows:
                 d.revoked = True
-                container.revoked_delegation_jtis.add(d.jti)
-            _audit(container, session, tenant_id=tenant_id, event_type="TaskCancelled",
+            task.queued_at = None
+            _audit(container, session, tenant_id=tenant_id, task_id=task_id, event_type="TaskCancelled",
                    actor=_actor(principal, task.agent_id), action="task.cancel",
                    inputs={"task_id": task_id}, result="cancelled")
             _emit(container, session, tenant_id=tenant_id, event_type="TaskCancelled",
@@ -224,13 +270,58 @@ def cancel_task(session: Session, container, *, tenant_id: str, task_id: str, pr
         return task
 
 
+def enqueue_task(session: Session, container, *, tenant_id: str, task_id: str,
+                 principal: str) -> Task:
+    """Hand execution to the worker (POST /tasks/{id}/execute?mode=async)."""
+    task = get_task(session, tenant_id, task_id)
+    if task.status in TERMINAL or task.queued_at is not None:
+        return task
+    killswitch.check(session, tenant_id)
+    task.queued_at = utcnow()
+    _audit(container, session, tenant_id=tenant_id, task_id=task_id, event_type="TaskQueued",
+           actor=_actor(principal, task.agent_id), action="task.enqueue",
+           inputs={"task_id": task_id}, result="queued")
+    session.flush()
+    return task
+
+
+def _approved_coverage(session: Session, task: Task) -> dict | None:
+    """Coverage from the task's latest approved approval, if it still matches
+    the artifact that was approved."""
+    ap = session.execute(
+        select(ApprovalRow).where(ApprovalRow.task_id == task.id, ApprovalRow.status == "approved")
+        .order_by(ApprovalRow.requested_at.desc()).limit(1)).scalars().first()
+    if ap is None:
+        return None
+    detail = ap.action_detail or {}
+    plan = detail.get("plan")
+    if plan is None or ap.action_hash != approval_svc.action_hash(
+            plan_action(task.plan, task.agent_id)):
+        return None
+    return {"id": ap.id, "status": "approved",
+            "tool_ids": [s.get("tool_id") for s in plan.get("steps", []) if s.get("tool_id")]}
+
+
+def resume_stale_task(session: Session, container, task: Task) -> Task:
+    """Worker crash recovery: continue an ``executing`` task whose heartbeat
+    went stale. Succeeded steps are never re-run (idempotency keys)."""
+    if task.status != "executing":
+        return task
+    killswitch.check(session, task.tenant_id)
+    _audit(container, session, tenant_id=task.tenant_id, task_id=task.id,
+           event_type="TaskResumed", actor={"type": "worker", "principal": "acp-worker"},
+           action="task.resume", inputs={"task_id": task.id}, result="resumed")
+    return _run_workflow(session, container, task, task.created_by or "acp-worker",
+                         plan_approval=_approved_coverage(session, task))
+
+
 # ---------------------------------------------------------------- authorize_tool_call (choke point #3)
 
 def authorize_tool_call(
     session: Session, container, *, tenant_id: str, agent_id: str, tool_id: str,
     args: dict, principal: str, task_id: str | None = None,
     delegation_token: str | None = None, data_classification: str = "internal",
-    plan_approval: dict | None = None,
+    plan_approval: dict | None = None, approval_id: str | None = None,
 ) -> dict[str, Any]:
     """The per-tool-call governance choke point.
 
@@ -249,11 +340,16 @@ def authorize_tool_call(
     tool = _tool_dict(tool_row)
     actor = _actor(principal, agent_id)
     tenant_policy = _tenant_policy(session, tenant_id)
+    sensitive = sensitive_fields(tool.get("schema"))
+    context = {"agent_version": agent["version"], "tool_version": tool["version"],
+               "tool_name": tool["name"]}
 
     def _deny(event_type: str, reason: str, reasons: list[str], policy=None, risk=None):
         _audit(container, session, tenant_id=tenant_id, task_id=task_id, event_type=event_type, actor=actor,
-               action="tool.invoke", inputs={"tool_id": tool_id, "args": args, "task_id": task_id},
-               policy=policy, risk=risk, result="denied")
+               action="tool.invoke",
+               inputs={"tool_id": tool_id, "args": args, "task_id": task_id, "reasons": reasons},
+               policy=policy, risk=risk, result="denied", context=context,
+               sensitive_keys=sensitive)
         _emit(container, session, tenant_id=tenant_id, event_type=event_type,
               task_id=task_id, agent_id=agent_id,
               payload={"tool_id": tool_id, "reason": reason})
@@ -261,6 +357,25 @@ def authorize_tool_call(
         # Denial records must survive even if the outer request later rolls back:
         # a deny decision is always durable (fail-closed auditability).
         session.commit()
+
+    # 0a. kill switches (global / tenant / agent), read from the database.
+    try:
+        killswitch.check(session, tenant_id, agent_row)
+    except PolicyDenied as exc:
+        _deny("KillSwitchDenied", exc.reason, [exc.reason])
+        raise
+
+    # 0b. integrity seals: records altered outside the API are not trusted.
+    if not container.sealer.agent_ok(agent_row) or not container.sealer.tool_ok(tool_row):
+        reason = "registry integrity seal invalid (record changed outside the control plane)"
+        _deny("SecurityViolationDetected", reason, [reason])
+        raise PolicyDenied(reason)
+
+    # 0c. arguments must match the registered schema.
+    schema_errors = _validate_args(tool, args)
+    if schema_errors:
+        _deny("PermissionDenied", "tool arguments failed schema validation", schema_errors)
+        raise PolicyDenied("tool arguments failed schema validation", schema_errors)
 
     # 1. identity: agent must be in an executable state.
     if agent["status"] not in ("activated", "monitoring", "evaluating"):
@@ -277,16 +392,51 @@ def authorize_tool_call(
     # 3. delegation: valid token, tool within scope.
     delegation_chain: list = []
     if delegation_token:
-        claims = container.delegation_issuer.validate(
-            delegation_token, tenant_id=tenant_id,
-            revoked_jtis=container.revoked_delegation_jtis,
-        )
+        try:
+            claims = container.delegation_issuer.validate(
+                delegation_token, tenant_id=tenant_id, session=session)
+        except PolicyDenied as exc:
+            _deny("PermissionDenied", exc.reason, [exc.reason])
+            raise
+        act = (claims.get("act") or {}).get("sub")
+        if act != agent_id:
+            _deny("PermissionDenied", "delegation token issued for a different agent",
+                  ["delegation actor mismatch"])
+            raise PolicyDenied("delegation token was issued for a different agent")
         if tool_id not in set(claims.get("scope_tools") or []):
             _deny("PermissionDenied", "tool outside delegation scope",
                   ["tool not within delegation scope"])
             raise PolicyDenied("delegation token does not cover this tool")
         delegation_chain = [{"jti": claims.get("jti"), "sub": claims.get("sub"),
-                             "act": claims.get("act"), "parent_jti": claims.get("parent_jti")}]
+                             "act": act, "parent_jti": claims.get("parent_jti")}]
+
+    # 3b. a previously granted approval for exactly this call (direct invocation).
+    consumed_approval = None
+    if approval_id:
+        ap = approval_svc.get_approval(session, tenant_id, approval_id)
+        problem = None
+        if ap.status != "approved":
+            problem = f"approval is {ap.status}, not approved"
+        elif ap.consumed_at is not None:
+            problem = "approval already used (single use)"
+        elif ap.action_hash != approval_svc.action_hash(tool_action(tool_id, agent_id, args)):
+            problem = "approval does not cover this exact tool call (tool, agent or arguments differ)"
+        if problem:
+            _deny("PermissionDenied", problem, [problem])
+            raise PolicyDenied(problem)
+        consumed_approval = ap
+        plan_approval = {"id": ap.id, "status": "approved", "tool_ids": [tool_id]}
+
+    # 3c. ABAC (clearance, risk ceiling, delegation scope) — before anyone is
+    # asked to approve a call that could never be allowed.
+    ok, abac_reasons = check_abac(
+        agent=agent, tool=tool,
+        delegation_scope_tools=(delegation_chain and [tool_id]) or ([tool_id] if delegation_token else []),
+        data_classification=data_classification,
+    )
+    if not ok:
+        _deny("PermissionDenied", "; ".join(abac_reasons), abac_reasons)
+        raise PolicyDenied(f"ABAC denied: {'; '.join(abac_reasons)}", abac_reasons)
 
     # 4. policy (PDP).
     policy_ctx = {
@@ -297,14 +447,22 @@ def authorize_tool_call(
     }
     decision = container.policy_engine.evaluate(policy_ctx)
     policy_ref = {"decision": decision.decision, "version_hash": decision.policy_version_hash,
+                  "refs": decision.policy_refs,
+                  "tenant_policy_hash": sha256_hex(repr(sorted(tenant_policy.items()))),
                   "reasons": decision.reasons}
+    covered = bool(plan_approval and plan_approval.get("status") == "approved"
+                   and tool_id in set(plan_approval.get("tool_ids") or []))
+    if covered:
+        policy_ref["approval_id"] = plan_approval.get("id")
     _audit(container, session, tenant_id=tenant_id, task_id=task_id, event_type="PolicyEvaluated", actor=actor,
            action="tool.invoke", inputs={"tool_id": tool_id, "args": args},
-           policy=policy_ref, result=decision.decision)
+           policy=policy_ref, result=decision.decision, context=context, sensitive_keys=sensitive)
     if decision.decision == "deny":
         _deny("PermissionDenied", "; ".join(decision.reasons), decision.reasons, policy=policy_ref)
         raise PolicyDenied(f"policy denied tool invoke: {'; '.join(decision.reasons)}", decision.reasons)
-    if decision.decision == "require_approval":
+    if decision.decision == "require_approval" and not covered:
+        tool_risk = container.risk_engine.assess({
+            "tools": [tool], "goal": "", "estimated_cost": float(tool.get("cost_per_call") or 0.0)})
         approval = approval_svc.create_approval(
             session, tenant_id=tenant_id, task_id=task_id,
             action_summary=f"invoke tool {tool['name']}",
@@ -312,24 +470,24 @@ def authorize_tool_call(
                            "policy_decision": decision.decision,
                            "policy_version_hash": decision.policy_version_hash,
                            "policy_reasons": decision.reasons},
-            risk_score=0.0, risk_level="medium", reasons=decision.reasons,
+            risk_score=tool_risk.risk_score, risk_level=tool_risk.risk_level,
+            reasons=decision.reasons,
             ttl_seconds=container.settings.approval_ttl_seconds,
+            requested_by=principal,
+            bound_action=tool_action(tool_id, agent_id, args),
+            required_approvals=container.settings.approvals_required(tool_risk.risk_level),
         )
+        _audit(container, session, tenant_id=tenant_id, task_id=task_id,
+               event_type="ApprovalRequested", actor=actor, action="tool.approval",
+               inputs={"tool_id": tool_id, "args": args, "approval_id": approval.id,
+                       "action_hash": approval.action_hash},
+               policy=policy_ref, result=f"approval={approval.id}", context=context,
+               sensitive_keys=sensitive)
         _emit(container, session, tenant_id=tenant_id, event_type="ApprovalRequested",
               task_id=task_id, agent_id=agent_id,
               payload={"approval_id": approval.id, "tool_id": tool_id})
         session.flush()
         raise ApprovalRequired(approval.id)
-
-    # 5. ABAC.
-    ok, abac_reasons = check_abac(
-        agent=agent, tool=tool,
-        delegation_scope_tools=(delegation_chain and [tool_id]) or ([tool_id] if delegation_token else []),
-        data_classification=data_classification,
-    )
-    if not ok:
-        _deny("PermissionDenied", "; ".join(abac_reasons), abac_reasons, policy=policy_ref)
-        raise PolicyDenied(f"ABAC denied: {'; '.join(abac_reasons)}", abac_reasons)
 
     # 6. risk (deterministic floor; model hook may only raise).
     risk = container.risk_engine.assess({
@@ -337,7 +495,8 @@ def authorize_tool_call(
     })
     risk_ref = {"score": risk.risk_score, "level": risk.risk_level}
     _audit(container, session, tenant_id=tenant_id, task_id=task_id, event_type="RiskAssessed", actor=actor,
-           action="tool.invoke", inputs={"tool_id": tool_id}, risk=risk_ref, result=risk.risk_level)
+           action="tool.invoke", inputs={"tool_id": tool_id}, risk=risk_ref, result=risk.risk_level,
+           context=context)
 
     # 7. budget at the choke point.
     estimated = float(tool.get("cost_per_call") or 0.0) + 0.002
@@ -351,8 +510,29 @@ def authorize_tool_call(
               task_id=task_id, agent_id=agent_id, payload={"reason": str(exc)})
         raise
 
+    # 7b. charge the envelope while its rows are still locked, mark any
+    # approval used, and make the authorization durable BEFORE the side
+    # effect: if the ledger cannot be written, the tool is never called.
+    charge = record_cost(session, tenant_id=tenant_id, amount=estimated, task_id=task_id,
+                         agent_id=agent_id, tool_id=tool_id, model=None,
+                         detail={"tool": tool["name"]})
+    if consumed_approval is not None:
+        consumed_approval.consumed_at = utcnow()
+    _audit(container, session, tenant_id=tenant_id, task_id=task_id, event_type="ToolAuthorized",
+           actor=actor, action="tool.invoke", inputs={"tool_id": tool_id, "args": args},
+           policy=policy_ref, risk=risk_ref, delegation_chain=delegation_chain,
+           result="authorized", context=context, sensitive_keys=sensitive)
+    session.commit()
+
     # 8. broker credential (server-side injection; never agent-visible).
-    lease = container.secret_broker.issue(tenant_id, tool_id, tool_name=tool.get("name", ""))
+    try:
+        lease = container.secret_broker.issue(tenant_id, tool_id, tool_name=tool.get("name", ""))
+    except Exception as exc:
+        record_cost(session, tenant_id=tenant_id, amount=-estimated, task_id=task_id,
+                    agent_id=agent_id, tool_id=tool_id, detail={"refund_of": charge.id})
+        _deny("ToolFailed", f"credential broker unavailable: {type(exc).__name__}",
+              ["credential broker unavailable (fail closed)"], policy=policy_ref, risk=risk_ref)
+        raise PolicyDenied("credential broker unavailable (fail closed)") from exc
 
     # 9. execute.
     with tracer.start_as_current_span("acp.tool.invoke", attributes={
@@ -362,9 +542,13 @@ def authorize_tool_call(
         try:
             result = container.tool_executor.invoke(tool, args, credential=lease)
         except Exception as exc:
+            record_cost(session, tenant_id=tenant_id, amount=-estimated, task_id=task_id,
+                        agent_id=agent_id, tool_id=tool_id, detail={"refund_of": charge.id})
             _audit(container, session, tenant_id=tenant_id, task_id=task_id, event_type="ToolFailed", actor=actor,
-                   action="tool.invoke", inputs={"tool_id": tool_id, "args": args},
-                   policy=policy_ref, risk=risk_ref, result="failed")
+                   action="tool.invoke",
+                   inputs={"tool_id": tool_id, "args": args, "error": str(exc)},
+                   policy=policy_ref, risk=risk_ref, result="failed", context=context,
+                   sensitive_keys=sensitive)
             _emit(container, session, tenant_id=tenant_id, event_type="ToolFailed",
                   task_id=task_id, agent_id=agent_id,
                   payload={"tool_id": tool_id, "error": str(exc)})
@@ -373,14 +557,13 @@ def authorize_tool_call(
         finally:
             container.secret_broker.revoke(lease["lease_id"])
 
-    # 10. meter cost.
-    record_cost(session, tenant_id=tenant_id, amount=estimated, task_id=task_id,
-                agent_id=agent_id, tool_id=tool_id, model=None,
-                detail={"tool": tool["name"]})
+    # 10. record the outcome (cost was charged at authorization).
     audit_row = _audit(
         container, session, tenant_id=tenant_id, task_id=task_id, event_type="ToolInvoked", actor=actor,
-        action="tool.invoke", inputs={"tool_id": tool_id, "args": args, "task_id": task_id},
+        action="tool.invoke",
+        inputs={"tool_id": tool_id, "args": args, "task_id": task_id, "result": result},
         policy=policy_ref, risk=risk_ref, delegation_chain=delegation_chain, result="ok",
+        context=context, sensitive_keys=sensitive,
     )
     _emit(container, session, tenant_id=tenant_id, event_type="ToolInvoked",
           task_id=task_id, agent_id=agent_id,
@@ -407,6 +590,8 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
     task = get_task(session, tenant_id, task_id)
     if task.status in TERMINAL:
         return task
+    killswitch.check(session, tenant_id)  # global / tenant switch: nothing starts or resumes
+    task.queued_at = None
     settings = container.settings
     actor = _actor(principal, task.agent_id)
     tenant_policy = _tenant_policy(session, tenant_id)
@@ -432,20 +617,29 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
         if ap.status == "approved":
             _emit(container, session, tenant_id=tenant_id, event_type="ApprovalGranted",
                   task_id=task_id, payload={"approval_id": ap.id, "decided_by": ap.decided_by})
-            _audit(container, session, tenant_id=tenant_id, event_type="ApprovalGranted",
-                   actor={"type": "human", "principal": ap.decided_by}, action="approval.decide",
-                   inputs={"approval_id": ap.id}, result="approved")
+            # The approval covers one exact artifact. If the plan or agent
+            # changed since the approver saw it, the approval is void.
+            detail = ap.action_detail or {}
+            if detail.get("plan") is not None:
+                current = plan_action(task.plan, task.agent_id)
+            else:
+                current = tool_action(detail.get("tool_id"), detail.get("agent_id"),
+                                      detail.get("args") or {})
+            if ap.action_hash != approval_svc.action_hash(current):
+                _deny_task(session, container, task, actor,
+                           "approved artifact changed after approval (binding mismatch)")
+                session.flush()
+                return task
             # The human approved this exact plan: its tool invocations must not
             # demand a second approval at the per-tool choke point. Coverage is
             # derived server-side from the approval's own action_detail (the
             # approved artifact), never from client input.
-            approved_plan = (ap.action_detail or {}).get("plan") or {}
-            plan_approval = {
-                "id": ap.id,
-                "status": "approved",
-                "tool_ids": [s.get("tool_id") for s in approved_plan.get("steps", [])
-                             if s.get("tool_id")],
-            }
+            approved_plan = detail.get("plan") or {}
+            covered_tools = [s.get("tool_id") for s in approved_plan.get("steps", [])
+                             if s.get("tool_id")]
+            if not approved_plan and detail.get("tool_id"):
+                covered_tools = [detail["tool_id"]]  # step-level approval raised mid-run
+            plan_approval = {"id": ap.id, "status": "approved", "tool_ids": covered_tools}
             return _run_workflow(session, container, task, principal,
                                  plan_approval=plan_approval)
         # rejected or expired
@@ -616,12 +810,17 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
                     },
                     risk_score=risk.risk_score, risk_level=risk.risk_level,
                     reasons=reasons, ttl_seconds=settings.approval_ttl_seconds,
+                    requested_by=task.created_by or principal,
+                    bound_action=plan_action(plan, chosen["id"]),
+                    required_approvals=settings.approvals_required(risk.risk_level),
                 )
                 _set_status(session, task, "awaiting_approval")
                 _audit(container, session, tenant_id=tenant_id, task_id=task.id,
                        event_type="ApprovalRequested",
                        actor=actor, action="plan.approval",
-                       inputs={"plan": plan},
+                       inputs={"plan": plan, "approval_id": approval.id,
+                               "action_hash": approval.action_hash,
+                               "required_approvals": approval.required_approvals},
                        policy={"decision": plan_decision.decision,
                                "version_hash": plan_decision.policy_version_hash},
                        risk={"score": risk.risk_score, "level": risk.risk_level},
@@ -672,21 +871,12 @@ def _run_workflow(session: Session, container, task: Task, principal: str,
                actor=actor, action="task.execute", inputs={"task_id": task.id}, result="executing")
         session.flush()
 
-        # Delegation token for this run: narrow-only, short-lived, tenant-bound.
+        # Delegation token for this run: narrow-only, short-lived, tenant-bound,
+        # recorded so cancel / budget kill can revoke it on every replica.
         plan_tool_ids = [s["tool_id"] for s in plan["steps"] if s.get("tool_id")]
-        delegation = container.delegation_issuer.issue(
-            tenant_id=tenant_id, subject=principal, actor_agent_id=agent["id"],
-            task_id=task.id, scope_tools=plan_tool_ids, audience="acp-tool-gateway",
-            ttl_seconds=600,
-        )
-        from datetime import timedelta
-        drow = Delegation(
-            id=new_id(), tenant_id=tenant_id, jti=delegation["jti"], subject=principal,
-            actor_agent_id=agent["id"], task_id=task.id, scope_tools=plan_tool_ids,
-            audience="acp-tool-gateway",
-            expires_at=utcnow() + timedelta(seconds=600),
-        )
-        session.add(drow)
+        delegation = mint_delegation(
+            session, container, tenant_id=tenant_id, subject=principal,
+            agent_id=agent["id"], task_id=task.id, scope_tools=plan_tool_ids)
         _emit(container, session, tenant_id=tenant_id, event_type="DelegationIssued",
               task_id=task.id, agent_id=agent["id"],
               payload={"jti": delegation["jti"], "scope_tools": plan_tool_ids})
@@ -709,7 +899,14 @@ def _run_workflow(session: Session, container, task: Task, principal: str,
                     plan_approval=plan_approval)
                 return out["result"]
             # Reasoning step (no tool): model call, metered.
-            text = provider.generate(f"goal: {task.goal}\nstep: {step_row.name}\nargs: {step_row.args}")
+            prompt = f"goal: {task.goal}\nstep: {step_row.name}\nargs: {step_row.args}"
+            text = provider.generate(prompt)
+            _audit(container, session, tenant_id=tenant_id, task_id=task.id,
+                   event_type="ModelInvoked", actor=actor, action="model.generate",
+                   inputs={"step_id": step_row.step_id, "prompt": prompt, "output": text},
+                   result="ok",
+                   context={"agent_version": agent["version"], "model": provider.name,
+                            "model_config": model_cfg})
             record_cost(session, tenant_id=tenant_id, amount=0.002, task_id=task.id,
                         agent_id=agent["id"], model=provider.name,
                         detail={"kind": "reasoning", "step": step_row.step_id})
@@ -756,7 +953,6 @@ def _run_workflow(session: Session, container, task: Task, principal: str,
                 select(Delegation).where(Delegation.task_id == task.id, Delegation.revoked.is_(False))
             ).scalars().all():
                 row.revoked = True
-                container.revoked_delegation_jtis.add(row.jti)
             transition(TASK_LIFECYCLE, task.status, "failed", what="task")
             task.status = "failed"
             task.error = f"budget exhausted (kill switch): {exc}"

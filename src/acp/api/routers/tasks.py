@@ -10,11 +10,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sse_starlette.sse import EventSourceResponse  # type: ignore
 
-from acp.api.deps import get_container, get_session, get_tenant
+from acp.api.deps import get_container, get_session, require
 from acp.api.routers._common import http_error
 from acp.api.schemas import TaskCreate
 from acp.core.container import AppContainer
 from acp.core.tenant import TenantContext
+from acp.db import bind_tenant
 from acp.db.models import Event
 from acp.orchestrator import service as orch
 
@@ -23,7 +24,7 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 @router.post("", status_code=201)
 def create_task(body: TaskCreate, session: Session = Depends(get_session),
-                tenant: TenantContext = Depends(get_tenant),
+                tenant: TenantContext = Depends(require("tasks.create")),
                 container: AppContainer = Depends(get_container)):
     try:
         task = orch.create_task(
@@ -39,14 +40,14 @@ def create_task(body: TaskCreate, session: Session = Depends(get_session),
 @router.get("")
 def list_tasks(status: str | None = Query(default=None),
                session: Session = Depends(get_session),
-               tenant: TenantContext = Depends(get_tenant)):
+               tenant: TenantContext = Depends(require("tasks.read"))):
     return {"items": [orch.task_to_dict(session, t)
                       for t in orch.list_tasks(session, tenant.tenant_id, status=status)]}
 
 
 @router.get("/{task_id}")
 def get_task(task_id: str, session: Session = Depends(get_session),
-             tenant: TenantContext = Depends(get_tenant)):
+             tenant: TenantContext = Depends(require("tasks.read"))):
     try:
         return orch.task_to_dict(session, orch.get_task(session, tenant.tenant_id, task_id))
     except Exception as exc:
@@ -54,14 +55,26 @@ def get_task(task_id: str, session: Session = Depends(get_session),
 
 
 @router.post("/{task_id}/execute")
-def execute_task(task_id: str, session: Session = Depends(get_session),
-                 tenant: TenantContext = Depends(get_tenant),
+def execute_task(task_id: str, mode: str = Query(default="sync", pattern="^(sync|async)$"),
+                 session: Session = Depends(get_session),
+                 tenant: TenantContext = Depends(require("tasks.execute")),
                  container: AppContainer = Depends(get_container)):
     """Run the governed pipeline to completion OR to the first approval pause.
 
     Returns the Task. If status == awaiting_approval, approve via
     POST /approvals/{id}/approve then call this endpoint again to resume.
+
+    ?mode=async queues the task for the worker and returns immediately; the
+    worker runs the same pipeline and resumes it after a crash.
     """
+    if mode == "async":
+        try:
+            task = orch.enqueue_task(session, container, tenant_id=tenant.tenant_id,
+                                     task_id=task_id, principal=tenant.principal)
+            session.commit()
+            return orch.task_to_dict(session, task)
+        except Exception as exc:
+            raise http_error(exc) from exc
     try:
         task = orch.execute_task(session, container, tenant_id=tenant.tenant_id,
                                  task_id=task_id, principal=tenant.principal)
@@ -73,7 +86,7 @@ def execute_task(task_id: str, session: Session = Depends(get_session),
 
 @router.post("/{task_id}/cancel")
 def cancel_task(task_id: str, session: Session = Depends(get_session),
-                tenant: TenantContext = Depends(get_tenant),
+                tenant: TenantContext = Depends(require("tasks.cancel")),
                 container: AppContainer = Depends(get_container)):
     """Kill switch: freeze the task and revoke its delegation chain."""
     try:
@@ -89,7 +102,7 @@ def cancel_task(task_id: str, session: Session = Depends(get_session),
 def task_events(task_id: str, wait: bool = Query(default=False),
                 timeout: float = Query(default=20.0, le=60.0),
                 session: Session = Depends(get_session),
-                tenant: TenantContext = Depends(get_tenant),
+                tenant: TenantContext = Depends(require("tasks.read")),
                 container: AppContainer = Depends(get_container)):
     try:
         orch.get_task(session, tenant.tenant_id, task_id)  # tenant-scoped 404/403
@@ -101,6 +114,7 @@ def task_events(task_id: str, wait: bool = Query(default=False),
         deadline = time.time() + (timeout if wait else 0)
         while True:
             with container.session() as s:
+                bind_tenant(s, tenant.tenant_id)
                 rows = s.execute(
                     select(Event).where(Event.task_id == task_id,
                                         Event.tenant_id == tenant.tenant_id)

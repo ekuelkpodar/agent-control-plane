@@ -37,7 +37,17 @@ def test_invoke_critical_tool_202_approval(app_client, H):
     h = H()
     crit = mk_tool(client, h, "mock_format_disk", risk_class="critical", cost_per_call=0.01,
                    metadata={"destructive": True})
-    agent = mk_agent(client, h, "ops-agent", [crit["id"]], capabilities=["ops"])
+    # An agent must be explicitly cleared for critical tools (default ceiling: high).
+    # Without clearance the call is denied outright: nobody is asked to approve
+    # something that could never run.
+    plain = mk_agent(client, h, "ops-agent", [crit["id"]], capabilities=["ops"])
+    r = client.post(f"/api/v1/tools/{crit['id']}/invoke", headers=h,
+                    json={"args": {"target": "/data"}, "agent_id": plain["id"]})
+    assert r.status_code == 403 and "max_risk_level" in r.text
+    r = client.post("/api/v1/agents", headers=h, json={
+        "name": "cleared-ops-agent", "tool_ids": [crit["id"]], "max_risk_level": "critical"})
+    agent = r.json()
+    client.post(f"/api/v1/agents/{agent['id']}/activate", headers=h, json={})
     r = client.post(f"/api/v1/tools/{crit['id']}/invoke", headers=h,
                     json={"args": {"target": "/data"}, "agent_id": agent["id"]})
     assert r.status_code == 202, r.text

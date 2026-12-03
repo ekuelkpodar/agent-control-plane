@@ -1,8 +1,9 @@
 """SQLAlchemy 2.0 declarative models.
 
 Portability rule: sqlalchemy.JSON, String(36) ids, naive UTC DateTime,
-no PG-only DDL in code. Postgres RLS is a deployment concern — the DDL is
-documented in docs/api-reference.md and enforced in the app layer on every query.
+no PG-only DDL in the models. Database-level guards (append-only triggers on
+the audit ledger, Postgres row-level security) live in acp.db.guards and are
+installed by the Alembic migrations and by init_db().
 """
 
 from __future__ import annotations
@@ -31,7 +32,39 @@ class Tenant(Base):
     __tablename__ = "tenants"
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    # Tenant kill switch: no task executes and no tool is invoked while set.
+    suspended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    suspended_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Legal hold: blocks erasure and retention purges of audit payloads.
+    legal_hold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = _ts()
+
+
+class SystemFlag(Base):
+    """Fleet-wide switches (e.g. key 'global_kill'). Not tenant-scoped."""
+
+    __tablename__ = "system_flags"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    updated_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    updated_at: Mapped[datetime] = _ts()
+
+
+class ApiKey(Base):
+    """Per-principal API credential. Only a SHA-256 of the secret is stored."""
+
+    __tablename__ = "api_keys"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)  # public key id
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    principal: Mapped[str] = mapped_column(String(256), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    secret_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    created_at: Mapped[datetime] = _ts()
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class Agent(Base):
@@ -47,6 +80,13 @@ class Agent(Base):
     tool_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     system_instructions: Mapped[str] = mapped_column(Text, nullable=False, default="")
     max_risk_level: Mapped[str] = mapped_column(String(16), nullable=False, default="high")
+    # Inventory record: owner, business_purpose, risk_tier, data_classes,
+    # validation_status, validated_by, validated_at, validated_version.
+    governance: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    suspended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)  # agent kill switch
+    # Control-plane signature over the authority-bearing fields (see acp.governance.integrity).
+    integrity_sig: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -75,6 +115,8 @@ class Tool(Base):
     cost_per_call: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     owner: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     metadata_: Mapped[dict] = mapped_column("metadata", JSON, nullable=False, default=dict)
+    created_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    integrity_sig: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     created_at: Mapped[datetime] = _ts()
 
 
@@ -94,6 +136,9 @@ class Task(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     correlation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    # Set when execution is handed to the worker (POST /tasks/{id}/execute?mode=async).
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -132,6 +177,15 @@ class Approval(Base):
     decided_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Authenticated principal whose request needs approving (never an approver).
+    requested_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    # SHA-256 of exactly what is being approved; execution re-checks it.
+    action_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    required_approvals: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # [{principal, role, auth_method, decision, note, at}] — one per distinct approver.
+    decisions: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Single-use for direct tool invocations.
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class AuditEntry(Base):
@@ -140,6 +194,8 @@ class AuditEntry(Base):
     __tablename__ = "audit_entries"
     seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    # Gapless per-tenant position in the chain (1, 2, 3, ...).
+    tenant_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     timestamp: Mapped[datetime] = _ts()
     event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -153,6 +209,61 @@ class AuditEntry(Base):
     prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     entry_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     signature: Mapped[str] = mapped_column(String(128), nullable=False)
+    key_id: Mapped[str] = mapped_column(String(32), nullable=False, default="")  # signing key
+    # Versions in force for this decision: agent_version, tool_version, model, ...
+    context: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class AuditChainHead(Base):
+    """Signed head of each tenant's chain. Locked for every append (serializes
+    writers) and compared by verify() (detects truncation)."""
+
+    __tablename__ = "audit_chain_heads"
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    entry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    head_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    signature: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    key_id: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    updated_at: Mapped[datetime] = _ts()
+
+
+class AuditCheckpoint(Base):
+    """Record of chain heads published to external (non-rewritable) sinks."""
+
+    __tablename__ = "audit_checkpoints"
+    id: Mapped[str] = _id()
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    entry_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    head_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    signature: Mapped[str] = mapped_column(String(128), nullable=False)
+    key_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    sinks: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = _ts()
+
+
+class AuditPayload(Base):
+    """Encrypted evidence for a ledger entry (redacted inputs/outputs).
+
+    The ledger keeps only the digest; this row holds the content, encrypted
+    under the tenant's data key. It is deletable (erasure, retention) without
+    breaking the chain.
+    """
+
+    __tablename__ = "audit_payloads"
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True)  # == audit_entries.seq
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = _ts()
+
+
+class TenantDataKey(Base):
+    """Per-tenant data key, wrapped by the master key. Deleting it
+    crypto-shreds every payload of the tenant."""
+
+    __tablename__ = "tenant_data_keys"
+    tenant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    wrapped_key: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = _ts()
 
 
 class Event(Base):
@@ -227,6 +338,7 @@ class PolicyBundle(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     content: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     bundle_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(256), nullable=False, default="")
     created_at: Mapped[datetime] = _ts()
 
 
