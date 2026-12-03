@@ -8,8 +8,9 @@ export ACP_API_URL=http://localhost:8000 # default
 python examples/logistics-agent/demo.py
 ```
 
-The script drives **only** the REST contract (`/api/v1`, Bearer auth,
-`X-Tenant-ID` header). All carrier data and the `mock_*` callables in the
+The script drives **only** the REST contract (`/api/v1`, Bearer auth). It uses
+the bootstrap key once to mint an operator key and a separate approver key,
+because the operator cannot approve its own request. All carrier data and the `mock_*` callables in the
 script are **MOCK** — they stand in for the real carrier APIs and the
 execution plane's tool dispatch. The control plane is never told the mocks
 are real.

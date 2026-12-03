@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from acp.core.utils import new_id, utcnow
+from acp.core.utils import new_id, redact, utcnow
 from acp.db.models import Event, Outbox
 
 log = logging.getLogger(__name__)
@@ -76,7 +76,9 @@ def record_event(
     correlation_id: str | None = None,
     payload: dict[str, Any] | None = None,
 ) -> Event:
-    """Write the domain event (selective event sourcing) + outbox row, then publish."""
+    """Write the domain event (selective event sourcing) + outbox row, then publish.
+    Payloads are redacted before they are stored or published."""
+    payload = redact(payload or {})
     event = Event(
         id=new_id(), tenant_id=tenant_id, type=event_type, task_id=task_id,
         agent_id=agent_id, correlation_id=correlation_id, payload=payload or {},

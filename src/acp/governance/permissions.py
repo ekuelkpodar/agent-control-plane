@@ -16,16 +16,36 @@ from typing import Any
 # Coarse, human-manageable roles (K8s-RBAC analogy).
 ROLES = ("platform_admin", "tenant_admin", "agent_operator", "approver", "auditor", "viewer")
 
+# Used only to pick the strongest role from an OIDC token and to stop a
+# principal minting a credential stronger than its own.
+ROLE_RANK = {"viewer": 0, "auditor": 1, "approver": 2, "agent_operator": 3,
+             "tenant_admin": 4, "platform_admin": 5}
+
+# Deliberate separations of duty:
+#  * agent_operator builds and runs agents but cannot register tools, change
+#    policy or budgets, validate agents, or decide approvals.
+#  * approver decides approvals but cannot create the work being approved.
+#  * auditor reads everything, including audit evidence, and changes nothing.
+#  * only platform_admin holds the fleet-wide kill switch.
 ROLE_PERMISSIONS: dict[str, set[str]] = {
     "platform_admin": {"*"},
     "tenant_admin": {
-        "agents.*", "tasks.*", "tools.*", "approvals.*", "budgets.*",
-        "policies.manage", "audit.read", "evaluations.*", "memory.*", "knowledge.*",
+        "agents.*", "tasks.*", "tools.*", "approvals.*", "budgets.*", "policies.*",
+        "audit.*", "evaluations.*", "memory.*", "knowledge.*", "apikeys.*",
+        "killswitch.tenant", "killswitch.agent", "killswitch.read", "ops.read",
     },
-    "agent_operator": {"agents.read", "agents.create", "tasks.*", "tools.read", "tools.invoke", "approvals.read", "memory.*"},
-    "approver": {"approvals.read", "approvals.decide", "tasks.read", "audit.read"},
-    "auditor": {"audit.read", "tasks.read", "agents.read", "evaluations.read"},
-    "viewer": {"agents.read", "tasks.read", "tools.read"},
+    "agent_operator": {
+        "agents.read", "agents.create", "agents.update", "agents.activate", "agents.deprecate",
+        "tasks.*", "tools.read", "tools.invoke", "approvals.read", "memory.*",
+        "evaluations.*", "budgets.read", "policies.read", "killswitch.agent",
+        "killswitch.read", "ops.read",
+    },
+    "approver": {"approvals.read", "approvals.decide", "tasks.read", "agents.read",
+                 "tools.read", "audit.read", "ops.read"},
+    "auditor": {"audit.read", "audit.read_payload", "audit.export", "tasks.read",
+                "agents.read", "tools.read", "approvals.read", "evaluations.read",
+                "budgets.read", "policies.read", "apikeys.read", "killswitch.read", "ops.read"},
+    "viewer": {"agents.read", "tasks.read", "tools.read", "ops.read"},
 }
 
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}

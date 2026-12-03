@@ -33,9 +33,41 @@ def test_env_broker_issue_revoke():
     assert not b.lease_valid(lease["lease_id"])
 
 
-def test_vault_stub_raises():
-    with pytest.raises(NotImplementedError):
-        VaultSecretBroker()
+def _vault(handler):
+    import httpx
+
+    return VaultSecretBroker("https://vault.internal:8200", token="t",
+                             client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_vault_broker_reads_kv2_at_call_time():
+    import httpx
+
+    seen = {}
+
+    def handler(request):
+        seen["url"], seen["token"] = str(request.url), request.headers["X-Vault-Token"]
+        return httpx.Response(200, json={"data": {"data": {"credential": "s3cr3t"}}})
+
+    lease = _vault(handler).issue("tenant-a", "tool-1", tool_name="carrier.book")
+    assert lease["_credential"] == "s3cr3t"
+    assert seen["url"].endswith("/v1/secret/data/acp/tools/tenant-a/carrier.book")
+    assert seen["token"] == "t"
+
+
+def test_vault_broker_missing_secret_is_empty_and_errors_fail_closed():
+    import httpx
+
+    assert _vault(lambda r: httpx.Response(404)).issue("t", "tool")["_credential"] == ""
+    with pytest.raises(httpx.HTTPStatusError):
+        _vault(lambda r: httpx.Response(503)).issue("t", "tool")
+
+
+def test_vault_broker_requires_address_and_token():
+    with pytest.raises(ValueError):
+        VaultSecretBroker("", token="t")
+    with pytest.raises(ValueError):
+        VaultSecretBroker("https://vault")
 
 
 # ---- cost ----

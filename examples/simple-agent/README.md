@@ -12,6 +12,11 @@ export ACP_API_URL=http://localhost:8000
 export ACP_TENANT_ID=demo
 ```
 
+> These commands use the bootstrap key, the only credential for which
+> `X-Tenant-ID` selects the tenant. For anything beyond a first try, mint a
+> per-principal key (`POST /api/v1/api-keys` with `{"principal": "...", "role":
+> "agent_operator"}`) and use it without the tenant header.
+
 ## 1. Register an agent
 
 ```bash

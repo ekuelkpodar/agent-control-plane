@@ -1,9 +1,9 @@
-"""ACP worker: outbox relay (+ future durable step execution).
+"""ACP worker.
 
-MVP note: task execution runs INLINE in the API process (POST /tasks/{id}/execute
-is synchronous and documented as such). This worker relays the transactional
-outbox to the event bus so events are published reliably even for work the API
-enqueues. Run: python -m acp.worker  or  acp-worker
+Runs tasks queued with ``POST /tasks/{id}/execute?mode=async``, reclaims tasks
+whose worker died mid-run, relays the transactional outbox to the event bus,
+publishes signed audit checkpoints to the configured external sinks and applies
+retention. Run: ``python -m acp.worker`` or ``acp-worker``.
 """
 
 from acp.worker.__main__ import main

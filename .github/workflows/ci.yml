@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -13,9 +16,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install ruff
+      - run: pip install ruff bandit
       - run: ruff check src apps tests
-      - run: ruff format --check src apps tests
+      # Static security analysis: medium severity and above fails the build.
+      - run: bandit -q -r src -ll
 
   test:
     runs-on: ubuntu-latest
@@ -23,33 +27,34 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: acp
+          POSTGRES_USER: acp_owner
           POSTGRES_PASSWORD: ci-password
-          POSTGRES_DB: acp
+          POSTGRES_DB: acp_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U acp"
-          --health-interval 10s --health-timeout 5s --health-retries 5
-      redis:
-        image: redis:7-alpine
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "pg_isready -U acp_owner -d acp_test"
           --health-interval 10s --health-timeout 5s --health-retries 5
     env:
-      DATABASE_URL: postgresql+psycopg://acp:ci-password@localhost:5432/acp
-      REDIS_URL: redis://localhost:6379/0
-      ACP_API_KEY: ci-test-key
-      TENANT_DEFAULT: default
+      # Enables tests/integration/test_postgres.py: migrations, row-level
+      # security, ledger immutability, concurrent writers.
+      ACP_TEST_POSTGRES_URL: postgresql+psycopg://acp_owner:ci-password@localhost:5432/acp_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
-      - run: pytest -q
+      # Enables tests/integration/test_opa.py: the pipeline against a real OPA.
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: "1.5.0"
+      - run: opa test integrations/opa/policies -v
+      # Runtime dependencies exactly as shipped: pinned versions, verified hashes.
+      - run: pip install --require-hashes -r requirements.lock
+      - run: pip install --no-deps -e .
+      - run: pip install pytest pytest-asyncio
+      - run: pytest -q -rs
 
-  audit:
+  dependencies:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +62,27 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pip-audit
-      - run: pip-audit --desc || true
+      # Blocking: a known vulnerability in a shipped dependency fails the build.
+      - run: pip-audit -r requirements.lock --require-hashes --disable-pip --desc
+      - run: pip-audit -r requirements.lock --require-hashes --disable-pip -f cyclonedx-json -o sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t agent-control-plane:ci .
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: agent-control-plane:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+      # The manifests must render, with the Rego the tests ran against.
+      - run: kubectl kustomize --load-restrictor=LoadRestrictionsNone infrastructure/kubernetes > /dev/null
 
   secrets:
     runs-on: ubuntu-latest

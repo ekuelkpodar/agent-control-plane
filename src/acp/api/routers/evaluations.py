@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from acp import __version__
-from acp.api.deps import get_session, get_tenant
+from acp.api.deps import get_session, require
 from acp.api.routers._common import http_error
 from acp.api.schemas import EvaluationCreate
 from acp.core.tenant import TenantContext
@@ -26,7 +26,7 @@ def health():
 @router.post("/evaluations", status_code=201)
 def create_evaluation(body: EvaluationCreate,
                       session: Session = Depends(get_session),
-                      tenant: TenantContext = Depends(get_tenant)):
+                      tenant: TenantContext = Depends(require("evaluations.create"))):
     try:
         ev = run_evaluation(session, tenant.tenant_id, body.agent_id, body.task_id, body.metrics)
         session.commit()
@@ -39,7 +39,7 @@ def create_evaluation(body: EvaluationCreate,
 
 @router.get("/evaluations/{evaluation_id}")
 def get_evaluation(evaluation_id: str, session: Session = Depends(get_session),
-                   tenant: TenantContext = Depends(get_tenant)):
+                   tenant: TenantContext = Depends(require("evaluations.read"))):
     from acp.db.models import Evaluation
     row = session.execute(
         select(Evaluation).where(Evaluation.id == evaluation_id,
@@ -55,7 +55,7 @@ def get_evaluation(evaluation_id: str, session: Session = Depends(get_session),
 
 @router.get("/metrics")
 def metrics(session: Session = Depends(get_session),
-            tenant: TenantContext = Depends(get_tenant)):
+            tenant: TenantContext = Depends(require("ops.read"))):
     t = tenant.tenant_id
     by_status = dict(session.execute(
         select(Task.status, func.count()).where(Task.tenant_id == t).group_by(Task.status)).all())
@@ -82,7 +82,7 @@ def metrics(session: Session = Depends(get_session),
 @router.get("/traces")
 def traces(task_id: str | None = Query(default=None),
            limit: int = Query(default=100, le=500),
-           tenant: TenantContext = Depends(get_tenant)):
+           tenant: TenantContext = Depends(require("ops.read"))):
     # Spans are tenant-scoped via the acp.tenant.id attribute set by the API.
     items = [s for s in recent_spans(task_id=task_id, limit=limit)
              if s["attributes"].get("acp.tenant.id", tenant.tenant_id) == tenant.tenant_id]

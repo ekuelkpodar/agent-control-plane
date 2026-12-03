@@ -1,7 +1,8 @@
-"""Middleware: correlation IDs + MVP auth (Bearer ACP_API_KEY + X-Tenant-ID).
+"""Middleware: correlation IDs + authentication.
 
-MVP auth: Authorization: Bearer <ACP_API_KEY>, X-Tenant-ID header.
-OIDC/SPIFFE are V1 (documented in docs/api-reference.md).
+Identity (tenant, principal, role) is derived from the verified credential by
+``acp.identity.Authenticator``. Headers such as ``X-Role`` and ``X-Principal``
+are ignored; ``X-Tenant-ID`` is honoured only for the bootstrap credential.
 """
 
 from __future__ import annotations
@@ -10,10 +11,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from acp.core.tenant import TenantContext, tenant_ctx
+from acp.core.tenant import tenant_ctx
+from acp.identity import Authenticator, AuthError, FailureThrottle
 from acp.observability import correlation_ctx, new_correlation_id
 
-PUBLIC_PATHS = {"/health", "/api/v1/health", "/openapi.json", "/docs", "/redoc"}
+PUBLIC_PATHS = {"/health", "/api/v1/health", "/openapi.json", "/docs", "/redoc",
+                "/.well-known/jwks.json"}
 
 
 class CorrelationMiddleware(BaseHTTPMiddleware):
@@ -26,37 +29,29 @@ class CorrelationMiddleware(BaseHTTPMiddleware):
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, api_key: str, require_tenant_header: bool = True):
+    def __init__(self, app, authenticator: Authenticator, max_failures_per_minute: int = 20):
         super().__init__(app)
-        self._api_key = api_key
-        self._require_tenant = require_tenant_header
-        if api_key == "dev-key-change-me":
-            import logging
-            logging.getLogger(__name__).warning(
-                "AUTH: using default dev API key — set ACP_API_KEY in production."
-            )
+        self._auth = authenticator
+        self._throttle = FailureThrottle(max_failures_per_minute)
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         if path in PUBLIC_PATHS or path.startswith("/dashboard"):
             return await call_next(request)
-        auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bearer ") or auth[len("Bearer "):] != self._api_key:
-            return JSONResponse({"detail": "unauthorized: invalid or missing API key"}, status_code=401)
-        tenant_id = request.headers.get("X-Tenant-ID", "")
-        if self._require_tenant and not tenant_id:
-            return JSONResponse({"detail": "missing X-Tenant-ID header"}, status_code=400)
-        from acp.governance.permissions import ROLES
-        role = request.headers.get("X-Role", "viewer")
-        if role not in ROLES:
-            return JSONResponse({"detail": f"unknown role: {role}"}, status_code=403)
-        tenant_ctx.set(TenantContext(
-            tenant_id=tenant_id or "default",
-            principal=request.headers.get("X-Principal", "api"),
-            api_key_id="default",
-            role=role,
-        ))
+        client = request.client.host if request.client else "unknown"
+        if self._throttle.blocked(client):
+            return JSONResponse({"detail": "too many failed authentication attempts"},
+                                status_code=429, headers={"Retry-After": "60"})
+        try:
+            ctx = self._auth.authenticate(request.headers.get("Authorization", ""),
+                                          request.headers.get("X-Tenant-ID", ""))
+        except AuthError as exc:
+            if exc.status == 401:
+                self._throttle.record(client)
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+        token = tenant_ctx.set(ctx)
+        request.state.tenant = ctx
         try:
             return await call_next(request)
         finally:
-            tenant_ctx.set(None)
+            tenant_ctx.reset(token)

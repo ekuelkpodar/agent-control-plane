@@ -1,3 +1,5 @@
+# API. Connects as the non-owner database role (acp_app) so row-level security
+# and the append-only ledger grants bind it. See infrastructure/postgres/roles.sql.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -17,36 +19,69 @@ spec:
         app.kubernetes.io/name: agent-control-plane
         app.kubernetes.io/component: api
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: api
-          image: agent-control-plane:latest
+          # Pin to a released, signed image digest (see docs/deployment/production.md).
+          image: ghcr.io/ekuelkpodar/agent-control-plane:0.2.0
           imagePullPolicy: IfNotPresent
           command: ["uvicorn", "acp.api:app", "--host", "0.0.0.0", "--port", "8000"]
           ports:
             - containerPort: 8000
               name: http
+          envFrom:
+            - configMapRef:
+                name: acp-config
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: acp-secrets
-                  key: DATABASE_URL
-            - name: REDIS_URL
-              value: "redis://acp-redis:6379/0"
+                  key: DATABASE_URL_APP
             - name: ACP_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: acp-secrets
                   key: ACP_API_KEY
-            - name: TENANT_DEFAULT
-              value: "default"
-            - name: LOG_LEVEL
-              value: "INFO"
+            - name: ACP_LEDGER_SIGNING_KEY_B64
+              valueFrom:
+                secretKeyRef:
+                  name: acp-secrets
+                  key: ACP_LEDGER_SIGNING_KEY_B64
+            - name: ACP_DELEGATION_SIGNING_KEY_B64
+              valueFrom:
+                secretKeyRef:
+                  name: acp-secrets
+                  key: ACP_DELEGATION_SIGNING_KEY_B64
+            - name: ACP_DATA_ENCRYPTION_KEY_B64
+              valueFrom:
+                secretKeyRef:
+                  name: acp-secrets
+                  key: ACP_DATA_ENCRYPTION_KEY_B64
+            - name: ACP_LEDGER_VERIFY_KEYS_B64
+              valueFrom:
+                secretKeyRef:
+                  name: acp-secrets
+                  key: ACP_LEDGER_VERIFY_KEYS_B64
+                  optional: true
+            - name: ACP_OPA_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: acp-secrets
+                  key: ACP_OPA_TOKEN
+                  optional: true
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: acp-secrets
+                  key: REDIS_URL
+                  optional: true
           livenessProbe:
             httpGet:
               path: /health
@@ -71,3 +106,43 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: vault-token
+              mountPath: /var/run/secrets/vault
+              readOnly: true
+        - name: opa
+          image: openpolicyagent/opa:1.5.0-static
+          args: ["run", "--server", "--addr=127.0.0.1:8181", "--log-level=info", "/policies"]
+          volumeMounts:
+            - name: opa-policies
+              mountPath: /policies
+              readOnly: true
+          livenessProbe:
+            exec:
+              command: ["/opa", "eval", "--format=raw", "true"]
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: opa-policies
+          configMap:
+            name: acp-opa-policies
+        # Populated by your Vault agent injector / CSI driver. An empty optional
+        # Secret keeps the manifest applyable before Vault is wired up.
+        - name: vault-token
+          secret:
+            secretName: acp-vault-token
+            optional: true

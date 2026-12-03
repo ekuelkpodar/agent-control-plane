@@ -3,20 +3,20 @@ No hidden global state — the container lives on app.state."""
 
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass, field
 
-from nacl.signing import SigningKey
-
+from acp.core import posture
 from acp.core.config import Settings
-from acp.db import get_session_factory, init_db
+from acp.core.crypto import Ed25519Signer, EnvelopeCipher, KeyRing
+from acp.db import get_engine, get_session_factory, init_db
 from acp.evaluation import run_evaluation  # noqa: F401  (re-export for services)
 from acp.events import EventBus, InProcessEventBus, RedisStreamsEventBus
 from acp.governance.audit import AuditLedger
 from acp.governance.delegation import DelegationIssuer
+from acp.governance.integrity import RegistrySealer
 from acp.governance.policy import build_policy_engine
 from acp.governance.risk import RiskEngine
-from acp.governance.secrets import EnvSecretBroker
+from acp.governance.secrets import build_secret_broker
 from acp.knowledge import KnowledgeService
 from acp.learning import LearningService
 from acp.memory import PostgresMemoryStore
@@ -36,7 +36,8 @@ class AppContainer:
     audit_ledger: AuditLedger = field(repr=False)
     event_bus: EventBus = field(repr=False)
     delegation_issuer: DelegationIssuer = field(repr=False)
-    secret_broker: EnvSecretBroker = field(repr=False)
+    secret_broker: object = field(repr=False)
+    sealer: RegistrySealer = field(repr=False)
     tool_executor: LocalFunctionToolExecutor = field(repr=False)
     planner: object = field(repr=False)
     router: WeightedRouter = field(repr=False)
@@ -44,36 +45,40 @@ class AppContainer:
     memory_store: PostgresMemoryStore = field(repr=False)
     knowledge: KnowledgeService = field(repr=False)
     learning: LearningService = field(repr=False)
-    revoked_delegation_jtis: set = field(default_factory=set, repr=False)
+    posture_findings: list = field(default_factory=list, repr=False)
 
     def session(self):
         return self.session_factory()
 
 
-def _ledger_signing_key(settings: Settings) -> SigningKey | None:
-    if settings.ledger_signing_key_b64:
-        return SigningKey(base64.b64decode(settings.ledger_signing_key_b64))
-    return None  # AuditLedger generates an ephemeral key and warns loudly
-
-
-def build_container(settings: Settings | None = None) -> AppContainer:
+def build_container(settings: Settings | None = None, *, component: str = "api") -> AppContainer:
     from acp.core.config import settings as default_settings
 
     settings = settings or default_settings
+    # Static checks first: in production, fail before touching anything.
+    if settings.is_production:
+        problems = posture.findings(settings, component=component)
+        if problems:
+            raise posture.InsecureConfiguration(
+                "refusing to start in production with an insecure configuration:\n  - "
+                + "\n  - ".join(problems))
     configure_observability(otlp_endpoint=settings.otlp_endpoint)
-    if settings.auto_migrate:
-        init_db(settings.database_url)
+    if settings.auto_migrate and not settings.is_production:
+        init_db(settings.database_url)  # production schema is managed by Alembic only
     session_factory = get_session_factory(settings.database_url)
+    findings = posture.enforce(settings, get_engine(settings.database_url), component=component)
 
     policy_engine = build_policy_engine(settings)
     risk_engine = RiskEngine(settings)
-    ledger = AuditLedger(_ledger_signing_key(settings))
+    ledger_signer = Ed25519Signer(settings.ledger_signing_key_b64, purpose="Audit ledger")
+    retired = KeyRing([k for k in settings.ledger_verify_keys_b64.split(",") if k.strip()])
+    ledger = AuditLedger(ledger_signer, retired,
+                         EnvelopeCipher(settings.data_encryption_key_b64))
     if settings.redis_url:
         event_bus: EventBus = RedisStreamsEventBus(settings.redis_url)
     else:
         event_bus = InProcessEventBus()
 
-    delegation_secret = getattr(settings, "delegation_signing_secret", "") or "dev-delegation-secret-change-me"
     container = AppContainer(
         settings=settings,
         session_factory=session_factory,
@@ -81,8 +86,10 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         risk_engine=risk_engine,
         audit_ledger=ledger,
         event_bus=event_bus,
-        delegation_issuer=DelegationIssuer(delegation_secret),
-        secret_broker=EnvSecretBroker(),
+        delegation_issuer=DelegationIssuer(
+            Ed25519Signer(settings.delegation_signing_key_b64, purpose="Delegation token")),
+        secret_broker=build_secret_broker(settings),
+        sealer=RegistrySealer(ledger_signer, ledger.keyring),
         tool_executor=LocalFunctionToolExecutor(),
         planner=build_planner(settings.planner),
         router=WeightedRouter(),
@@ -90,5 +97,6 @@ def build_container(settings: Settings | None = None) -> AppContainer:
         memory_store=PostgresMemoryStore(),
         knowledge=KnowledgeService(),
         learning=LearningService(policy_engine),
+        posture_findings=findings,
     )
     return container

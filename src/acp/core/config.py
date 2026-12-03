@@ -1,49 +1,129 @@
-"""Runtime configuration (pydantic-settings, ACP_ prefix)."""
+"""Runtime configuration (pydantic-settings).
+
+Every setting is read from ``ACP_<NAME>``. The infrastructure URLs also accept
+the conventional unprefixed names (``DATABASE_URL``, ``REDIS_URL``, ``OPA_URL``,
+``OTEL_EXPORTER_OTLP_ENDPOINT``) so compose files, CI and Kubernetes manifests
+that use them configure the service instead of being silently ignored.
+
+``ACP_ENVIRONMENT=production`` turns on the startup posture check in
+``acp.core.posture``: the service refuses to start with development defaults.
+"""
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_DEV_API_KEY = "dev-key-change-me"
+
+
+def _env(name: str, *extra: str) -> AliasChoices:
+    # The ACP_-prefixed name wins when both are set.
+    return AliasChoices(f"ACP_{name.upper()}", *extra)
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="ACP_", extra="ignore")
+    model_config = SettingsConfigDict(env_prefix="ACP_", extra="ignore", populate_by_name=True)
+
+    # --- Deployment profile ---
+    environment: str = Field(default="development")  # development | production
 
     # --- Database ---
-    database_url: str = Field(default="sqlite:///./acp.db")
-    auto_migrate: bool = Field(default=True)  # create_all on startup (dev); use Alembic in prod
+    database_url: str = Field(default="sqlite:///./acp.db",
+                              validation_alias=_env("database_url", "DATABASE_URL"))
+    # create_all on startup. Development only: production must run `alembic upgrade head`.
+    auto_migrate: bool = Field(default=True)
 
-    # --- Auth (MVP: shared API key + tenant header; OIDC/SPIFFE are V1) ---
-    api_key: str = Field(default="dev-key-change-me")
-    require_tenant_header: bool = Field(default=True)
+    # --- Authentication ---
+    # Bootstrap credential: authenticates as platform_admin and may address any
+    # tenant via X-Tenant-ID. Use it to provision per-principal API keys, then
+    # disable it (ACP_BOOTSTRAP_KEY_ENABLED=false). Never the day-to-day credential.
+    api_key: str = Field(default=DEFAULT_DEV_API_KEY)
+    bootstrap_key_enabled: bool = Field(default=True)
+    require_tenant_header: bool = Field(default=True)  # for the bootstrap credential only
+    auth_max_failures_per_minute: int = Field(default=20)  # per client address; then 429
+
+    # OIDC bearer tokens (human users via the enterprise IdP).
+    oidc_issuer: str | None = Field(default=None)
+    oidc_audience: str | None = Field(default=None)
+    oidc_jwks_url: str | None = Field(default=None)
+    oidc_jwks_json: str | None = Field(default=None)  # inline JWKS (air-gapped installs, tests)
+    oidc_algorithms: str = Field(default="RS256,ES256,EdDSA")
+    oidc_tenant_claim: str = Field(default="tenant")
+    oidc_roles_claim: str = Field(default="roles")
+    oidc_principal_claim: str = Field(default="sub")
+    # "idp-group=acp_role,other-group=approver"; identity mapping when empty.
+    oidc_role_map: str = Field(default="")
 
     # --- Integrations ---
-    opa_url: str | None = Field(default=None)  # e.g. http://localhost:8181 ; enables OPA adapter
-    redis_url: str | None = Field(default=None)  # enables RedisStreamsEventBus; else in-process
-    otlp_endpoint: str | None = Field(default=None)  # OTLP HTTP endpoint; else console exporter
+    opa_url: str | None = Field(default=None, validation_alias=_env("opa_url", "OPA_URL"))
+    opa_token: str | None = Field(default=None)  # bearer token for OPA's REST API
+    redis_url: str | None = Field(default=None, validation_alias=_env("redis_url", "REDIS_URL"))
+    otlp_endpoint: str | None = Field(
+        default=None, validation_alias=_env("otlp_endpoint", "OTEL_EXPORTER_OTLP_ENDPOINT"))
+
+    # --- Secret broker: env (dev) | vault | none ---
+    secret_broker: str = Field(default="env")
+    vault_addr: str | None = Field(default=None, validation_alias=_env("vault_addr", "VAULT_ADDR"))
+    vault_token: str | None = Field(default=None, validation_alias=_env("vault_token", "VAULT_TOKEN"))
+    vault_token_file: str | None = Field(default=None)
+    vault_kv_mount: str = Field(default="secret")
+    vault_path_prefix: str = Field(default="acp/tools")
 
     # --- Governance knobs ---
     approval_ttl_seconds: int = Field(default=900)  # approval expiry; timeout == DENY
-    risk_approval_threshold: float = Field(default=70.0)  # score >= this => requires_human_approval
+    allow_self_approval: bool = Field(default=False)  # requester may never approve by default
+    # Distinct approvers required per risk level, e.g. "critical:2,high:1".
+    approvals_required_by_risk: str = Field(default="")
+    risk_approval_threshold: float = Field(default=70.0)
     high_risk_score: float = Field(default=50.0)
     critical_risk_score: float = Field(default=75.0)
-    tenant_cost_approval_threshold: float = Field(default=5.0)  # plan est. cost above => approval
+    tenant_cost_approval_threshold: float = Field(default=5.0)
     budget_alert_thresholds: str = Field(default="50,80,95")
+    # Agents must carry governance.validation_status == "validated" (set by a
+    # second person) before activation. Always enforced in production.
+    require_agent_validation: bool = Field(default=False)
 
     # --- Workflow ---
     step_max_retries: int = Field(default=3)
     step_retry_base_seconds: float = Field(default=0.2)
     planner: str = Field(default="deterministic")  # deterministic | rule_based
     router_weights: str = Field(default="capability:0.30,cost:0.15,latency:0.10,risk:0.15,policy:0.15,availability:0.10,history:0.05")
+    task_lease_seconds: int = Field(default=60)  # worker reclaims executing tasks with older heartbeats
 
-    # --- Audit ledger signing (Ed25519) ---
-    ledger_signing_key_b64: str | None = Field(default=None)  # base64 32-byte seed; generated ephemerally if absent (dev only)
+    # --- Signing keys (Ed25519, base64 32-byte seeds) ---
+    ledger_signing_key_b64: str | None = Field(default=None)  # ephemeral if absent (dev only)
+    # Retired ledger PUBLIC keys (base64, comma-separated) kept for verifying old entries.
+    ledger_verify_keys_b64: str = Field(default="")
+    delegation_signing_key_b64: str | None = Field(default=None)  # ephemeral if absent (dev only)
+
+    # --- Audit evidence ---
+    # 32-byte base64 master key wrapping per-tenant data keys for the encrypted
+    # audit payload store. Ephemeral if absent (dev only: payloads unreadable after restart).
+    data_encryption_key_b64: str | None = Field(default=None)
+    audit_payload_retention_days: int = Field(default=0)  # 0 = keep until erased
+    audit_checkpoint_dir: str | None = Field(default=None)  # mount WORM / object-lock storage here
+    audit_checkpoint_webhook_url: str | None = Field(default=None)  # e.g. SIEM HTTP collector
+    audit_checkpoint_interval_seconds: int = Field(default=300)
+    event_retention_days: int = Field(default=0)  # 0 = keep
 
     # --- Models (mock by default) ---
     default_model_provider: str = Field(default="mock")
     default_model: str = Field(default="mock-llm-1")
 
-    version: str = Field(default="0.1.0")
+    version: str = Field(default="0.2.0")
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment.lower() in ("production", "prod")
+
+    def approvals_required(self, risk_level: str) -> int:
+        for part in self.approvals_required_by_risk.split(","):
+            if ":" in part:
+                level, _, n = part.partition(":")
+                if level.strip().lower() == (risk_level or "").lower():
+                    return max(1, int(n))
+        return 1
 
 
 settings = Settings()

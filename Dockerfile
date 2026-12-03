@@ -1,4 +1,4 @@
-# Multi-stage build: builder installs deps, runtime stays slim.
+# Multi-stage build: builder installs hash-pinned deps, runtime stays slim.
 FROM python:3.12-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -12,9 +12,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml ./
-# Install the package + runtime deps into a prefix we can copy over.
-RUN pip install --prefix=/install --no-warn-script-location .
+# Dependencies come from the lock file: exact versions, verified hashes.
+COPY requirements.lock ./
+RUN pip install --prefix=/install --no-warn-script-location --require-hashes -r requirements.lock
+
+COPY pyproject.toml README.md ./
+COPY src/ ./src/
+RUN pip install --prefix=/install --no-warn-script-location --no-deps .
 
 # ---- runtime ----
 FROM python:3.12-slim AS runtime
@@ -31,7 +35,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /install /usr/local
 COPY src/ /app/src/
 COPY apps/ /app/apps/
-COPY policies/ /app/policies/
+COPY alembic/ /app/alembic/
+COPY alembic.ini /app/alembic.ini
+COPY integrations/opa/policies/ /app/policies/
+COPY infrastructure/postgres/ /app/infrastructure/postgres/
 
 WORKDIR /app
 ENV PYTHONPATH=/app/src:/app/apps

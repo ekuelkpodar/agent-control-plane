@@ -1,0 +1,14 @@
+# Signed audit checkpoints. This is the tamper-evidence anchor: back it with
+# storage the database administrators cannot rewrite (object-lock bucket via
+# CSI, WORM volume), or drop it and use ACP_AUDIT_CHECKPOINT_WEBHOOK_URL to
+# ship checkpoints to your SIEM instead.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: acp-checkpoints
+  namespace: agent-control-plane
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi

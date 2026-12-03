@@ -15,6 +15,19 @@ from acp.core.errors import (
 )
 
 
+def actor_of(tenant) -> dict:
+    return {"type": tenant.auth_method, "principal": tenant.principal, "role": tenant.role}
+
+
+def audit_admin(container, session, tenant, *, event_type: str, action: str,
+                inputs: dict | None = None, result: str = "ok"):
+    """Administrative changes (registrations, grants, policy, budgets, keys,
+    switches) are ledger events like any agent action."""
+    return container.audit_ledger.append(
+        session, tenant_id=tenant.tenant_id, event_type=event_type, actor=actor_of(tenant),
+        action=action, inputs=inputs or {}, result=result)
+
+
 def http_error(exc: Exception) -> HTTPException:
     # Cross-tenant attempts must surface to the app-level exception handler,
     # which audits SecurityViolationDetected before responding. Never swallow.

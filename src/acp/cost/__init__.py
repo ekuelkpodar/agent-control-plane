@@ -48,12 +48,16 @@ def total_cost(session: Session, tenant_id: str, *, task_id=None, agent_id=None,
     return float(session.execute(q).scalar_one())
 
 
-def get_budget(session: Session, tenant_id: str, scope: str, scope_id: str) -> Budget | None:
-    return session.execute(
-        select(Budget).where(
-            Budget.tenant_id == tenant_id, Budget.scope == scope, Budget.scope_id == scope_id
-        ).order_by(Budget.created_at.desc())
-    ).scalars().first()
+def get_budget(session: Session, tenant_id: str, scope: str, scope_id: str,
+               lock: bool = False) -> Budget | None:
+    q = select(Budget).where(
+        Budget.tenant_id == tenant_id, Budget.scope == scope, Budget.scope_id == scope_id
+    ).order_by(Budget.created_at.desc())
+    if lock:
+        # Serializes concurrent spenders on the same envelope (Postgres row lock)
+        # until the caller records its charge and commits.
+        q = q.with_for_update()
+    return session.execute(q).scalars().first()
 
 
 def check_budget(
@@ -69,6 +73,11 @@ def check_budget(
 
     Returns {"ok": True, "used_pct": ...} or raises BudgetExhausted at 100%.
     """
+    # Lock every applicable envelope BEFORE summing spend, so two replicas
+    # cannot both pass the check against the same remaining budget.
+    for scope, scope_id in (("task", task_id), ("agent", agent_id), ("tenant", tenant_id)):
+        if scope_id:
+            get_budget(session, tenant_id, scope, scope_id, lock=True)
     envelopes = []
     if task_id:
         envelopes.append(("task", task_id, total_cost(session, tenant_id, task_id=task_id)))
@@ -79,7 +88,7 @@ def check_budget(
     worst_pct = 0.0
     alerts: list[str] = []
     for scope, scope_id, used in envelopes:
-        budget = get_budget(session, tenant_id, scope, scope_id)
+        budget = get_budget(session, tenant_id, scope, scope_id, lock=True)
         if not budget or budget.limit <= 0:
             continue
         projected = used + additional

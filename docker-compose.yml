@@ -33,10 +33,10 @@ services:
       timeout: 5s
       retries: 5
 
-  # OPA sidecar for the production policy decision point.
-  # Optional profile: `docker compose --profile governance up`.
-  # Without it, the API falls back to the built-in MVP evaluator
-  # (local dev only — NOT production authorization).
+  # OPA: the policy decision point. Optional profile:
+  #   docker compose --profile governance up
+  # and set OPA_URL=http://opa:8181 in .env so the API uses it. Without OPA_URL
+  # the API uses the built-in evaluator (local dev only, refused in production).
   opa:
     image: openpolicyagent/opa:1.5.0
     profiles: ["governance"]
@@ -47,7 +47,7 @@ services:
       - "--addr=0.0.0.0:8181"
       - "/policies"
     volumes:
-      - ./policies:/policies:ro
+      - ./integrations/opa/policies:/policies:ro
     ports:
       - "${OPA_PORT:-8181}:8181"
     healthcheck:
@@ -56,15 +56,29 @@ services:
       timeout: 5s
       retries: 5
 
+  # Applies the schema (Alembic) before the API and worker start.
+  migrate:
+    build: .
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
   api:
     build: .
     restart: unless-stopped
     env_file: .env
+    environment:
+      ACP_AUTO_MIGRATE: "false"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "${ACP_API_PORT:-8000}:8000"
     command: >
@@ -81,6 +95,10 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
+    environment:
+      ACP_AUTO_MIGRATE: "false"
+    volumes:
+      - acp-checkpoints:/var/lib/acp/checkpoints
     depends_on:
       postgres:
         condition: service_healthy
@@ -95,3 +113,7 @@ volumes:
     name: acp-postgres
   acp-redis:
     name: acp-redis
+  # Signed audit checkpoints. In production mount non-rewritable storage here
+  # (object-lock bucket, WORM volume) or use ACP_AUDIT_CHECKPOINT_WEBHOOK_URL.
+  acp-checkpoints:
+    name: acp-checkpoints

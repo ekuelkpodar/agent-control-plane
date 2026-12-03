@@ -35,7 +35,14 @@ class MinimalRuleEngine:
         self._settings = settings
 
     def version_hash(self) -> str:
-        return sha256_hex(GUARDRAILS_VERSION)
+        """Identifies the rule set actually in force: the evaluator's source
+        plus the settings that change its outcomes."""
+        import inspect
+
+        s = self._settings
+        knobs = f"{getattr(s, 'tenant_cost_approval_threshold', '')}"
+        return sha256_hex(
+            GUARDRAILS_VERSION + "|" + inspect.getsource(type(self).evaluate) + "|" + knobs)
 
     # ctx keys: kind (task_admission|plan_admission|tool_invoke|memory_write|learning),
     # tenant_id, agent{...}, tool{...}, plan{...}, args, cost_estimate, tenant_policy{...}
@@ -181,27 +188,55 @@ class MinimalRuleEngine:
 
 
 class OPAEngine:
-    """OPA/Rego PDP via HTTP. Used only when ACP_OPA_URL is set.
+    """OPA/Rego PDP via HTTP. Used when ACP_OPA_URL (or OPA_URL) is set.
 
     Fail-closed: OPA unreachable / malformed response => DENY.
+
+    ``version_hash`` identifies the policy that decided: a digest of the Rego
+    modules OPA has loaded plus any bundle revisions it reports. It is
+    refreshed at most every ``revision_ttl`` seconds.
     """
 
-    def __init__(self, opa_url: str, timeout: float = 2.0):
-        self._url = opa_url.rstrip("/") + "/v1/data/acp/authz"
-        self._timeout = timeout
-        self._fallback = None
+    def __init__(self, opa_url: str, timeout: float = 2.0, token: str | None = None,
+                 revision_ttl: float = 30.0, client: httpx.Client | None = None):
+        self._base = opa_url.rstrip("/")
+        # The bundle's decision document is the `result` rule of package acp.authz.
+        # (Querying the package root returns its default `decision`, which is deny.)
+        self._url = self._base + "/v1/data/acp/authz/result"
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self._client = client or httpx.Client(timeout=timeout, headers=headers)
+        self._revision_ttl = revision_ttl
+        self._revision = "unknown"
+        self._revision_at = 0.0
+        self._bundles: dict[str, Any] = {}
 
-    def set_fallback(self, engine: MinimalRuleEngine) -> None:
-        self._fallback = engine
+    def _refresh_revision(self) -> None:
+        import time
+
+        if time.time() - self._revision_at < self._revision_ttl:
+            return
+        try:
+            resp = self._client.get(self._base + "/v1/policies")
+            resp.raise_for_status()
+            modules = sorted((m.get("id", ""), m.get("raw", "")) for m in resp.json().get("result", []))
+            self._revision = sha256_hex(repr(modules))
+        except Exception as exc:
+            log.warning("could not read OPA policy modules for version pinning: %s", exc)
+            self._revision = "unknown"
+        self._revision_at = time.time()
 
     def version_hash(self) -> str:
-        return sha256_hex("opa:" + self._url)
+        self._refresh_revision()
+        return sha256_hex(f"opa|{self._revision}|{sorted(self._bundles.items())!r}")
 
     def evaluate(self, ctx: dict[str, Any]) -> PolicyDecision:
         try:
-            resp = httpx.post(self._url, json={"input": ctx}, timeout=self._timeout)
+            resp = self._client.post(self._url, params={"provenance": "true"}, json={"input": ctx})
             resp.raise_for_status()
-            result = resp.json().get("result") or {}
+            body = resp.json()
+            result = body.get("result") or {}
+            bundles = (body.get("provenance") or {}).get("bundles") or {}
+            self._bundles = {k: (v or {}).get("revision", "") for k, v in bundles.items()}
         except Exception as exc:  # fail closed: rail unreachable => deny
             log.error("OPA unreachable (%s) — failing closed (deny)", exc)
             return PolicyDecision(
@@ -226,12 +261,10 @@ class OPAEngine:
 def build_policy_engine(settings) -> MinimalRuleEngine | OPAEngine:
     minimal = MinimalRuleEngine(settings)
     if settings.opa_url:
-        engine = OPAEngine(settings.opa_url)
-        engine.set_fallback(minimal)
-        log.info("Policy engine: OPA at %s (MinimalRuleEngine as documented fallback)", settings.opa_url)
-        return engine
+        log.info("Policy engine: OPA at %s (unreachable => deny)", settings.opa_url)
+        return OPAEngine(settings.opa_url, token=getattr(settings, "opa_token", None))
     log.warning(
         "Policy engine: MinimalRuleEngine (MVP default, NON-PRODUCTION). "
-        "Set ACP_OPA_URL to use OPA/Rego."
+        "Set ACP_OPA_URL to use OPA/Rego; ACP_ENVIRONMENT=production requires it."
     )
     return minimal

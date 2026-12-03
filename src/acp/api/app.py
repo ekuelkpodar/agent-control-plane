@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from acp import __version__
 from acp.api.middleware import AuthMiddleware, CorrelationMiddleware
-from acp.api.routers import agents, approvals, audit, cost, evaluations, tasks, tools
+from acp.api.routers import admin, agents, approvals, audit, cost, evaluations, tasks, tools
 from acp.core.config import Settings, settings
 from acp.core.container import AppContainer, build_container
 from acp.core.errors import (
@@ -27,6 +27,8 @@ from acp.core.errors import (
     PolicyDenied,
     SecurityViolation,
 )
+from acp.db import bind_tenant
+from acp.identity import Authenticator
 
 log = logging.getLogger(__name__)
 
@@ -46,8 +48,9 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.state.container = container
 
     app.add_middleware(CorrelationMiddleware)
-    app.add_middleware(AuthMiddleware, api_key=cfg.api_key,
-                       require_tenant_header=cfg.require_tenant_header)
+    app.add_middleware(AuthMiddleware,
+                       authenticator=Authenticator(cfg, container.session_factory),
+                       max_failures_per_minute=cfg.auth_max_failures_per_minute)
 
     # ---- error mapping (fail-closed semantics preserved over HTTP) ----
     @app.exception_handler(NotFound)
@@ -57,21 +60,27 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(SecurityViolation)
     async def _security(request, exc):
         # Any cross-tenant access attempt = SecurityViolationDetected event + deny.
+        ctx = getattr(request.state, "tenant", None)
         try:
             container: AppContainer = request.app.state.container
-            tenant_id = request.headers.get("X-Tenant-ID", "unknown")
+            tenant_id = ctx.tenant_id if ctx else "unknown"
+            principal = ctx.principal if ctx else "unauthenticated"
             with container.session() as session:
+                bind_tenant(session, tenant_id)
                 container.audit_ledger.append(
                     session, tenant_id=tenant_id, event_type="SecurityViolationDetected",
-                    actor={"type": "api", "principal": request.headers.get("X-Principal", "api")},
+                    actor={"type": "principal", "principal": principal},
                     action=request.url.path, inputs={"detail": str(exc)}, result="denied")
                 from acp.events import record_event as _record
                 _record(session, container.event_bus, tenant_id=tenant_id,
                         event_type="SecurityViolationDetected",
                         payload={"detail": str(exc), "path": request.url.path})
                 session.commit()
-        except Exception as audit_exc:  # audit failure must not mask the denial
-            log.warning("failed to audit security violation: %s", audit_exc)
+        except Exception as audit_exc:
+            # The request is denied either way; an unrecorded denial is an
+            # operational alarm, not a silent condition.
+            log.error("AUDIT WRITE FAILED for security violation on %s: %s",
+                      request.url.path, audit_exc)
         return JSONResponse({"detail": f"security violation: {exc}"}, status_code=403)
 
     @app.exception_handler(PolicyDenied)
@@ -106,6 +115,12 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.include_router(audit.router, prefix="/api/v1")
     app.include_router(cost.router, prefix="/api/v1")
     app.include_router(evaluations.router, prefix="/api/v1")
+    app.include_router(admin.router, prefix="/api/v1")
+
+    @app.get("/.well-known/jwks.json", include_in_schema=False)
+    def _jwks():
+        """Public key for verifying delegation tokens."""
+        return container.delegation_issuer.jwks()
 
     # Root-level health alias (contract: GET /health). The versioned
     # /api/v1/health remains the canonical endpoint.
@@ -135,6 +150,10 @@ app = create_app()
 
 
 def main() -> None:
+    import os
+
     import uvicorn
 
-    uvicorn.run("acp.api.app:app", host="0.0.0.0", port=8000)
+    # Loopback unless told otherwise; containers set ACP_HOST=0.0.0.0 explicitly.
+    uvicorn.run("acp.api.app:app", host=os.environ.get("ACP_HOST", "127.0.0.1"),
+                port=int(os.environ.get("ACP_PORT", "8000")))
