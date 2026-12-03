@@ -1,19 +1,21 @@
-"""SAML 2.0 Web SSO: assertion consumer service and SP metadata.
+"""SAML 2.0 Web SSO: login redirect, assertion consumer service, SP metadata.
 
-These two routes are reached without a bearer credential (the signed
+These routes are reached without a bearer credential (the signed
 assertion is the credential). A verified assertion is exchanged for a
 short-lived API key bound to the asserted principal, tenant and role.
 """
 
 from __future__ import annotations
 
+import hmac
 import logging
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 
 from acp.api.deps import get_container
@@ -48,6 +50,50 @@ def metadata(container: AppContainer = Depends(get_container)):
     _configured(cfg)
     return Response(saml.sp_metadata(cfg.saml_sp_entity_id, cfg.saml_acs_url),
                     media_type="application/samlmetadata+xml")
+
+
+REQUEST_COOKIE = "acp_saml_req"
+
+
+@router.get("/login")
+def login(RelayState: str = "",  # noqa: N803  (the SAML parameter name)
+          container: AppContainer = Depends(get_container)):
+    """SP-initiated sign-on: send the browser to the identity provider with an
+    AuthnRequest. The request id is remembered server-side (single use, short
+    lived) and in a cookie, so the answer must come back through the browser
+    that asked for it."""
+    cfg = container.settings
+    _configured(cfg)
+    if not cfg.saml_idp_sso_url:
+        raise HTTPException(404, "SP-initiated SAML is not configured")
+    if len(RelayState) > 80:
+        raise HTTPException(400, "RelayState is limited to 80 bytes")
+    request_id, xml = saml.authn_request(cfg.saml_sp_entity_id, cfg.saml_acs_url,
+                                         cfg.saml_idp_sso_url)
+    with container.session() as session:
+        session.add(SamlAssertionSeen(
+            assertion_id=f"req|{request_id}",
+            expires_at=utcnow() + timedelta(seconds=cfg.saml_request_ttl_seconds)))
+        session.commit()
+    response = RedirectResponse(saml.redirect_url(cfg.saml_idp_sso_url, xml, RelayState),
+                                status_code=302, headers={"Cache-Control": "no-store"})
+    # SameSite=None: the identity provider posts back cross-site.
+    response.set_cookie(REQUEST_COOKIE, request_id, max_age=cfg.saml_request_ttl_seconds,
+                        path="/sso/saml", secure=True, httponly=True, samesite="none")
+    return response
+
+
+def _consume_request(session, request: Request, request_id: str) -> bool:
+    """True if ``request_id`` is an unexpired AuthnRequest issued here to this
+    browser. It is deleted either way it is found: a request answers once."""
+    cookie = request.cookies.get(REQUEST_COOKIE, "")
+    row = session.get(SamlAssertionSeen, f"req|{request_id}")
+    if row is None:
+        return False
+    live = row.expires_at > utcnow()
+    session.execute(delete(SamlAssertionSeen).where(
+        SamlAssertionSeen.assertion_id == f"req|{request_id}"))
+    return live and hmac.compare_digest(cookie.encode(), request_id.encode())
 
 
 @router.post("/acs")
@@ -87,6 +133,17 @@ async def assertion_consumer_service(request: Request,
         expires = min(expires, identity.session_not_on_or_after)
     with container.session() as session:
         bind_tenant(session, tenant_id)
+        if identity.in_response_to:
+            ours = _consume_request(session, request, identity.in_response_to)
+            session.commit()
+            bind_tenant(session, tenant_id)
+            if not ours:
+                log.warning("SAML response answers a request that is unknown, used, expired "
+                            "or from another browser")
+                raise HTTPException(401, "SAML response rejected")
+        elif not cfg.saml_allow_unsolicited:
+            log.warning("unsolicited SAML response refused (ACP_SAML_ALLOW_UNSOLICITED=false)")
+            raise HTTPException(401, "SAML response rejected")
         # One-time use: the primary key makes a concurrent replay lose the race.
         session.add(SamlAssertionSeen(
             assertion_id=f"{identity.issuer}|{identity.assertion_id}"[:256],
@@ -126,4 +183,7 @@ async def assertion_consumer_service(request: Request,
         session.commit()
         body = {"api_key": plaintext, "token_type": "Bearer", "principal": identity.name_id,
                 "tenant_id": tenant_id, "role": role, "expires_at": expires.isoformat() + "Z"}
-    return JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+    response = JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+    if identity.in_response_to:
+        response.delete_cookie(REQUEST_COOKIE, path="/sso/saml")
+    return response

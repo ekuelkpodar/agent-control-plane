@@ -194,6 +194,33 @@ jobs:
           python3 scripts/smoke_test.py http://localhost:18000 ci-bootstrap-key-0123456789abcdef
           # The decisions above came from the OPA sidecar, not the built-in evaluator.
           kubectl -n acp logs deployment/acp-api -c opa --tail=200 | grep -c "Received request" || true
+      # The chart's NetworkPolicies, observed rather than assumed: the API is
+      # reachable from the ingress namespace only, and pods of the release can
+      # open connections only on the ports the chart lists.
+      - name: Network policies are enforced
+        run: |
+          kubectl create namespace ingress-nginx
+          kubectl -n acp run sink --image=busybox:1.36 --labels=app=sink --port=9999 \
+            -- httpd -f -p 9999
+          kubectl -n acp expose pod sink --port=9999
+          kubectl -n acp wait --for=condition=Ready pod/sink --timeout=120s
+          reach() {  # namespace host port
+            kubectl -n "$1" run "probe-$RANDOM" --rm -i --restart=Never --quiet \
+              --image=busybox:1.36 -- nc -z -w 5 "$2" "$3"
+          }
+          reach ingress-nginx acp-api.acp.svc 8000
+          reach default sink.acp.svc 9999        # the sink itself is reachable...
+          if reach default acp-api.acp.svc 8000; then
+            echo "the API is reachable from outside the ingress namespace" >&2; exit 1
+          fi
+          api=$(kubectl -n acp get pod -l app.kubernetes.io/component=api \
+            --field-selector=status.phase=Running -o name | head -1)
+          py='import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 5)'
+          kubectl -n acp exec "$api" -c api -- python -c "$py" postgres 5432
+          kubectl -n acp exec "$api" -c api -- python -c "$py" vault 8200
+          if kubectl -n acp exec "$api" -c api -- python -c "$py" sink 9999; then
+            echo "an API pod opened a connection on a port the chart does not allow" >&2; exit 1
+          fi
       - name: Diagnostics
         if: failure()
         run: |

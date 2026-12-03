@@ -79,6 +79,32 @@ covered_by_plan_approval if {
 	count(tools) > 0
 }
 
+# ------------------------------------------------- regulatory packs
+# Packs live in packages acp.packs.<name> (see packs/) and are switched on per
+# tenant: {"packs": ["pci", "hipaa"]} in the tenant policy. A pack contributes
+# `deny` and `require_approval` reasons. Naming a pack that is not loaded
+# denies, so a typo or a missing file cannot switch a control off quietly.
+enabled_packs contains name if {
+	some name in object.get(object.get(input, "tenant_policy", {}), "packs", [])
+}
+
+missing_packs contains name if {
+	some name in enabled_packs
+	not data.acp.packs[name]
+}
+
+pack_denials contains msg if {
+	some name in enabled_packs
+	some reason in data.acp.packs[name].deny
+	msg := sprintf("%s: %s", [name, reason])
+}
+
+pack_approvals contains msg if {
+	some name in enabled_packs
+	some reason in data.acp.packs[name].require_approval
+	msg := sprintf("%s: %s", [name, reason])
+}
+
 # ------------------------------------------------- decision composition
 # Platform guardrails override tenant policy; deny wins over approval.
 result := {"decision": "deny",
@@ -93,10 +119,23 @@ result := {"decision": "deny",
 	"reasons": ["tool denied by tenant policy"],
 	"policy_refs": ["tenant.policy.tool_denylist"]} if {
 	deny_tenant_denylist
+} else := {"decision": "deny",
+	"reasons": [sprintf("policy pack %q is enabled for this tenant but not loaded", [name]) |
+		some name in missing_packs],
+	"policy_refs": ["platform.guardrail.pack_missing"]} if {
+	count(missing_packs) > 0
+} else := {"decision": "deny",
+	"reasons": [msg | some msg in pack_denials],
+	"policy_refs": [sprintf("pack.%s", [name]) | some name in enabled_packs]} if {
+	count(pack_denials) > 0
 } else := {"decision": "allow",
 	"reasons": ["covered by approved plan approval"],
 	"policy_refs": ["plan.approval.coverage"]} if {
 	covered_by_plan_approval
+} else := {"decision": "require_approval",
+	"reasons": [msg | some msg in pack_approvals],
+	"policy_refs": [sprintf("pack.%s", [name]) | some name in enabled_packs]} if {
+	count(pack_approvals) > 0
 } else := {"decision": "require_approval",
 	"reasons": ["high-risk action requires human approval"],
 	"policy_refs": ["platform.guardrail.high_risk_approval"]} if {

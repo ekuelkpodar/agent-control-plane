@@ -63,7 +63,7 @@ else
 fi
 cp -r "$ROOT/infrastructure/kubernetes" "$OUT/manifests/kubernetes"
 cp -r "$ROOT/infrastructure/postgres" "$OUT/manifests/postgres"
-cp "$ROOT"/integrations/opa/policies/*.rego "$OUT/policies/"
+cp -r "$ROOT"/integrations/opa/policies/. "$OUT/policies/"
 cp "$ROOT/scripts/airgap-load.sh" "$ROOT/docs/deployment/air-gapped.md" "$OUT/"
 
 ( cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS )

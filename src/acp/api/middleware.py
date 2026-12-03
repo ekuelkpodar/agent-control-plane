@@ -18,7 +18,7 @@ from acp.observability import correlation_ctx, new_correlation_id
 PUBLIC_PATHS = {"/health", "/api/v1/health", "/openapi.json", "/docs", "/redoc",
                 "/.well-known/jwks.json", "/sso/saml/metadata"}
 # Authenticated by a signed SAML assertion rather than a bearer credential.
-SSO_LOGIN_PATHS = {"/sso/saml/acs"}
+SSO_LOGIN_PATHS = {"/sso/saml/acs", "/sso/saml/login"}
 
 
 class CorrelationMiddleware(BaseHTTPMiddleware):

@@ -6,9 +6,9 @@
     definition) and, if one is configured, on the deployment-wide allowlist.
     Private, loopback, link-local and cloud-metadata addresses are refused,
     and redirects are not followed. The brokered credential is attached here,
-    server-side. (The host is resolved once for the check and again by the
-    HTTP client; a network egress policy is still the backstop against DNS
-    rebinding.)
+    server-side. The connection is made to the address that was checked (the
+    hostname is used only for the Host header, SNI and certificate
+    verification), so a DNS answer that changes after the check is not used.
 
 ``SandboxedToolExecutor``
     Runs a Python entry point in a separate process with CPU, memory, file
@@ -17,9 +17,13 @@
     containment for semi-trusted code. It is not a microVM: for hostile code
     run the worker under gVisor/Kata (see the Helm chart's ``runtimeClassName``).
 
+``McpToolExecutor``
+    Calls a tool on a remote Model Context Protocol server through the same
+    egress controls, optionally pinned to the definition that was reviewed.
+
 ``DispatchingToolExecutor``
-    Chooses by the tool's metadata: ``http`` -> HTTP, ``sandbox`` -> sandbox,
-    otherwise the in-process registry of built-in functions.
+    Chooses by the tool's metadata: ``http`` -> HTTP, ``mcp`` -> MCP,
+    ``sandbox`` -> sandbox, otherwise the in-process registry of built-ins.
 """
 
 from __future__ import annotations
@@ -93,6 +97,16 @@ def check_egress(url: str, tool_hosts: list[str], global_hosts: list[str], *,
     return host, addresses[0], port
 
 
+def pin_address(url: str, host: str, ip: str, port: int) -> tuple[str, dict]:
+    """The URL rewritten to the checked IP, and the request extensions that keep
+    TLS (SNI and certificate verification) bound to the original hostname."""
+    parts = urlsplit(url)
+    literal = f"[{ip}]" if ":" in ip else ip
+    target = parts._replace(netloc=f"{literal}:{port}").geturl()
+    extensions = {"sni_hostname": host} if parts.scheme == "https" else {}
+    return target, extensions
+
+
 class HttpToolExecutor(ToolExecutor):
     def __init__(self, settings, *, client_factory=None, resolver=socket.getaddrinfo):
         self._settings = settings
@@ -108,35 +122,31 @@ class HttpToolExecutor(ToolExecutor):
         return httpx.Client(timeout=self._settings.tool_http_timeout_seconds,
                             follow_redirects=False, trust_env=False)
 
-    def invoke(self, tool: dict[str, Any], args: dict[str, Any], *,
-               credential: dict | None = None) -> dict[str, Any]:
-        meta = tool.get("metadata") or {}
-        spec = meta.get("http") or {}
-        egress = meta.get("egress") or {}
-        url = spec.get("url") or ""
-        method = (spec.get("method") or "POST").upper()
+    def send(self, method: str, url: str, egress: dict, *, headers: dict, json_body: Any = None,
+             params: dict | None = None) -> tuple[int, Any, bytes, str, str]:
+        """One governed request: egress check, connection pinned to the checked
+        address, no redirects, capped response. Returns (status, response
+        headers, body, host, ip)."""
+        method = method.upper()
         if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
             raise EgressDenied(f"unsupported HTTP method {method!r}")
         host, ip, port = check_egress(
             url, list(egress.get("allowed_hosts") or []), self._global,
             allow_private=self._settings.tool_egress_allow_private,
             allow_http=bool(egress.get("allow_http")), resolver=self._resolver)
-        headers = {"Accept": "application/json", **(spec.get("headers") or {})}
-        secret = (credential or {}).get("_credential")
-        if secret:
-            header = spec.get("auth_header") or "Authorization"
-            scheme = spec.get("auth_scheme", "Bearer")
-            headers[header] = f"{scheme} {secret}".strip()
         scheme = urlsplit(url).scheme
         client = self._client(host, ip, port, scheme)
+        # Connect to the checked address, not to whatever the name resolves to now.
+        target, extensions = pin_address(url, host, ip, port)
+        headers = {**headers, "Host": host if port in (80, 443) else f"{host}:{port}"}
         limit = self._settings.tool_http_max_response_bytes
-        kwargs: dict[str, Any] = {"headers": headers}
-        if method == "GET":
-            kwargs["params"] = args
-        else:
-            kwargs["json"] = args
+        kwargs: dict[str, Any] = {"headers": headers, "extensions": extensions}
+        if params is not None:
+            kwargs["params"] = params
+        if json_body is not None:
+            kwargs["json"] = json_body
         try:
-            with client.stream(method, url, **kwargs) as resp:
+            with client.stream(method, target, **kwargs) as resp:
                 if 300 <= resp.status_code < 400:
                     raise EgressDenied(
                         f"redirect to {resp.headers.get('location')!r} refused (not followed)")
@@ -145,10 +155,22 @@ class HttpToolExecutor(ToolExecutor):
                     body += chunk
                     if len(body) > limit:
                         raise EgressDenied(f"response exceeds {limit} bytes")
-                status = resp.status_code
-                ctype = resp.headers.get("content-type", "")
+                return resp.status_code, resp.headers, body, host, ip
         finally:
             client.close()
+
+    def invoke(self, tool: dict[str, Any], args: dict[str, Any], *,
+               credential: dict | None = None) -> dict[str, Any]:
+        meta = tool.get("metadata") or {}
+        spec = meta.get("http") or {}
+        method = (spec.get("method") or "POST").upper()
+        headers = {"Accept": "application/json", **(spec.get("headers") or {})}
+        headers.update(auth_header(spec, credential))
+        status, resp_headers, body, host, ip = self.send(
+            method, spec.get("url") or "", meta.get("egress") or {}, headers=headers,
+            params=args if method == "GET" else None,
+            json_body=None if method == "GET" else args)
+        ctype = resp_headers.get("content-type", "")
         if "json" in ctype:
             try:
                 payload: Any = json.loads(body or b"null")
@@ -159,6 +181,142 @@ class HttpToolExecutor(ToolExecutor):
         if status >= 400:
             raise RuntimeError(f"tool endpoint returned HTTP {status}")
         return {"ok": True, "status": status, "egress": {"host": host, "ip": ip}, "body": payload}
+
+
+def auth_header(spec: dict, credential: dict | None) -> dict:
+    """The brokered credential as a request header (never part of the arguments)."""
+    secret = (credential or {}).get("_credential")
+    if not secret:
+        return {}
+    header = spec.get("auth_header") or "Authorization"
+    scheme = spec.get("auth_scheme", "Bearer")
+    return {header: f"{scheme} {secret}".strip()}
+
+
+MCP_PROTOCOL_VERSION = "2025-06-18"
+
+
+def mcp_definition_digest(definition: dict) -> str:
+    """What a remote MCP tool claims to be: name, description and input schema."""
+    import hashlib
+
+    material = {k: definition.get(k) for k in ("name", "description", "inputSchema")}
+    return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
+class McpToolExecutor(ToolExecutor):
+    """Calls one tool on a remote Model Context Protocol server (Streamable
+    HTTP transport) through the same egress controls as an HTTP tool.
+
+    ``metadata.mcp``: ``url``, ``tool`` (the remote tool's name) and optionally
+    ``definition_sha256``. When the digest is set, the server's current
+    definition of the tool is fetched before every call and must match: a
+    server that changes a tool's description or schema after it was reviewed
+    (a "rug pull") is refused. The digest is part of the sealed registry
+    record, so it cannot be edited in the database either.
+
+    Only ``tools/call`` is spoken. Server-initiated requests (sampling,
+    elicitation, roots) are not answered, and nothing the server returns is
+    executed: the result is data handed back to the governed caller.
+    """
+
+    def __init__(self, http: HttpToolExecutor):
+        self._http = http
+
+    @staticmethod
+    def _messages(headers, body: bytes) -> list[dict]:
+        """JSON-RPC messages from a JSON or text/event-stream response body."""
+        if "text/event-stream" in headers.get("content-type", ""):
+            out = []
+            for event in body.decode("utf-8", "replace").replace("\r\n", "\n").split("\n\n"):
+                data = "\n".join(line[5:].lstrip(" ") for line in event.split("\n")
+                                 if line.startswith("data:"))
+                if data:
+                    try:
+                        out.append(json.loads(data))
+                    except ValueError:
+                        continue
+            return out
+        if not body.strip():
+            return []
+        parsed = json.loads(body)
+        return parsed if isinstance(parsed, list) else [parsed]
+
+    def _rpc(self, spec: dict, egress: dict, headers: dict, method: str, params: dict | None,
+             request_id: int | None) -> tuple[dict | None, Any]:
+        message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        if request_id is not None:
+            message["id"] = request_id
+        status, resp_headers, body, _, _ = self._http.send(
+            "POST", spec.get("url") or "", egress, headers=headers, json_body=message)
+        if status >= 400:
+            raise RuntimeError(f"MCP server returned HTTP {status} for {method}")
+        if request_id is None:
+            return None, resp_headers
+        try:
+            messages = self._messages(resp_headers, body)
+        except ValueError as exc:
+            raise RuntimeError(f"MCP server sent an unreadable reply to {method}") from exc
+        for reply in messages:
+            if isinstance(reply, dict) and reply.get("id") == request_id \
+                    and ("result" in reply or "error" in reply):
+                if "error" in reply:
+                    err = reply["error"] or {}
+                    raise RuntimeError(f"MCP {method} failed: {str(err.get('message'))[:200]}")
+                return reply["result"] or {}, resp_headers
+        raise RuntimeError(f"MCP server did not answer {method}")
+
+    def invoke(self, tool: dict[str, Any], args: dict[str, Any], *,
+               credential: dict | None = None) -> dict[str, Any]:
+        meta = tool.get("metadata") or {}
+        spec = meta.get("mcp") or {}
+        egress = meta.get("egress") or {}
+        name = spec.get("tool") or ""
+        if not name:
+            raise EgressDenied("MCP tool declares no remote tool name")
+        headers = {"Accept": "application/json, text/event-stream",
+                   "Content-Type": "application/json", **auth_header(spec, credential)}
+        init, resp_headers = self._rpc(spec, egress, headers, "initialize", {
+            "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "agent-control-plane", "version": "1"}}, 1)
+        session = resp_headers.get("mcp-session-id")
+        if session:
+            headers["Mcp-Session-Id"] = session
+        headers["MCP-Protocol-Version"] = str(init.get("protocolVersion") or MCP_PROTOCOL_VERSION)
+        try:
+            self._rpc(spec, egress, headers, "notifications/initialized", None, None)
+            pinned = spec.get("definition_sha256")
+            if pinned:
+                definition, cursor = None, None
+                for _ in range(20):  # bounded pagination
+                    page, _h = self._rpc(spec, egress, headers, "tools/list",
+                                         {"cursor": cursor} if cursor else {}, 2)
+                    definition = next((t for t in page.get("tools") or []
+                                       if isinstance(t, dict) and t.get("name") == name), None)
+                    cursor = page.get("nextCursor")
+                    if definition is not None or not cursor:
+                        break
+                if definition is None:
+                    raise EgressDenied(f"MCP server no longer offers tool {name!r}")
+                if mcp_definition_digest(definition) != pinned:
+                    raise EgressDenied(
+                        f"MCP tool {name!r} changed since it was reviewed "
+                        "(definition digest mismatch); re-review and re-register it")
+            result, _h = self._rpc(spec, egress, headers, "tools/call",
+                                   {"name": name, "arguments": args}, 3)
+        finally:
+            if session:
+                with contextlib.suppress(Exception):
+                    self._http.send("DELETE", spec.get("url") or "", egress, headers=headers)
+        if result.get("isError"):
+            text = " ".join(str(c.get("text", "")) for c in result.get("content") or []
+                            if isinstance(c, dict))
+            raise RuntimeError(f"MCP tool reported an error: {text[:300]}")
+        return {"ok": True, "content": result.get("content") or [],
+                "structured": result.get("structuredContent")}
 
 
 _RUNNER = r"""
@@ -257,6 +415,7 @@ class DispatchingToolExecutor(ToolExecutor):
     def __init__(self, settings, local: LocalFunctionToolExecutor | None = None):
         self.local = local or LocalFunctionToolExecutor()
         self.http = HttpToolExecutor(settings)
+        self.mcp = McpToolExecutor(self.http)
         self._settings = settings
         self._sandbox: SandboxedToolExecutor | None = None
 
@@ -269,13 +428,16 @@ class DispatchingToolExecutor(ToolExecutor):
 
     def runtime_for(self, tool: dict[str, Any]) -> str:
         meta = tool.get("metadata") or {}
-        return "http" if meta.get("http") else "sandbox" if meta.get("sandbox") else "local"
+        return ("http" if meta.get("http") else "mcp" if meta.get("mcp")
+                else "sandbox" if meta.get("sandbox") else "local")
 
     def invoke(self, tool: dict[str, Any], args: dict[str, Any], *,
                credential: dict | None = None) -> dict[str, Any]:
         runtime = self.runtime_for(tool)
         if runtime == "http":
             return self.http.invoke(tool, args, credential=credential)
+        if runtime == "mcp":
+            return self.mcp.invoke(tool, args, credential=credential)
         if runtime == "sandbox":
             if self._sandbox is None:
                 self._sandbox = SandboxedToolExecutor(self._settings)

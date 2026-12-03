@@ -162,3 +162,79 @@ def test_drift_detected_and_recorded_once(app_client, H, monkeypatch):
     quiet = SimpleNamespace(**{**cfg.model_dump(), "drift_min_events": 10_000})
     with container.session() as s:
         assert drift.assess(s, quiet, "tenant-a", agent["id"])["drifted"] is False
+
+
+def test_evaluation_gates_must_be_met_before_a_model_is_approved(tmp_path):
+    import json
+
+    from acp.api.app import create_app
+    from acp.core.config import Settings
+    from acp.db import reset_db_cache
+
+    gates = {"low": {"task_success": 0.8},
+             "high": {"task_success": {"min": 0.95}, "harmful_output_rate": {"max": 0.01}}}
+    cfg = Settings(database_url=f"sqlite:///{tmp_path / 't.db'}", api_key=API_KEY,
+                   model_evaluation_gates=json.dumps(gates))
+    reset_db_cache()
+    with TestClient(create_app(cfg), raise_server_exceptions=False) as c:
+        alice, bob = _key(c, "tenant_admin", "alice"), _key(c, "tenant_admin", "bob")
+        viewer = _key(c, "viewer", "vera")
+        mid = c.post("/api/v1/models", headers=alice, json={
+            "provider": "mock", "name": "m", "version": "1", "risk_tier": "high"}).json()["id"]
+        url = f"/api/v1/models/{mid}"
+
+        # No results yet: both gates are open, approval is refused and says why.
+        g = c.get(f"{url}/gates", headers=viewer).json()
+        assert g["passed"] is False and {x["metric"] for x in g["checks"]} == {
+            "task_success", "harmful_output_rate"}
+        r = c.post(f"{url}/approve", headers=bob, json={})
+        assert r.status_code == 403 and "task_success (no result)" in r.text
+
+        # Good enough for a low-risk model, not for a high-risk one (tiers inherit upward).
+        r = c.post(f"{url}/evaluations", headers=alice, json={
+            "suite": "regression-v3", "dataset_digest": "sha256:abc",
+            "metrics": {"task_success": 0.9, "harmful_output_rate": 0.0}})
+        assert r.status_code == 201 and r.json()["gates"]["passed"] is False
+        assert c.post(f"{url}/approve", headers=bob, json={}).status_code == 403
+
+        # The approver cannot assert the result instead of recording one.
+        r = c.post(f"{url}/approve", headers=bob, json={"validation": {
+            "evaluations": [{"metrics": {"task_success": 1.0, "harmful_output_rate": 0}}],
+            "gates": []}})
+        assert r.status_code == 403
+
+        assert c.post(f"{url}/evaluations", headers=viewer, json={
+            "suite": "s", "metrics": {"task_success": 1.0}}).status_code == 403
+        assert c.post(f"{url}/evaluations", headers=alice, json={
+            "suite": "s", "metrics": {}}).status_code == 400
+
+        # A later run that regresses one metric re-closes its gate.
+        c.post(f"{url}/evaluations", headers=alice, json={
+            "suite": "regression-v4", "metrics": {"task_success": 0.97}})
+        c.post(f"{url}/evaluations", headers=alice, json={
+            "suite": "safety-v2", "metrics": {"harmful_output_rate": 0.05}})
+        assert c.post(f"{url}/approve", headers=bob, json={}).status_code == 403
+        c.post(f"{url}/evaluations", headers=alice, json={
+            "suite": "safety-v3", "metrics": {"harmful_output_rate": 0.002}})
+
+        r = c.post(f"{url}/approve", headers=bob, json={"validation": {"report": "MV-7"}})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["status"] == "approved" and body["validation"]["report"] == "MV-7"
+        assert len(body["validation"]["evaluations"]) == 4
+        assert all(x["passed"] for x in body["validation"]["gates"])
+
+        events = [e["event_type"] for e in c.get(
+            "/api/v1/audit?limit=100", headers=alice).json()["items"]]
+        assert events.count("ModelEvaluationRecorded") == 4
+
+
+def test_evaluation_gate_configuration_errors_are_not_silent():
+    from acp.governance import model_inventory as mi
+
+    with pytest.raises(ValueError, match="not valid JSON"):
+        mi.evaluation_gates(SimpleNamespace(model_evaluation_gates="{"), "low")
+    with pytest.raises(ValueError, match="min and/or max"):
+        mi.evaluation_gates(SimpleNamespace(model_evaluation_gates='{"low": {"x": {"atleast": 1}}}'),
+                            "low")
+    assert mi.evaluation_gates(SimpleNamespace(model_evaluation_gates=""), "critical") == {}

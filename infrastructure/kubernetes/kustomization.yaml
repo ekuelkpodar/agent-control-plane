@@ -21,6 +21,10 @@ configMapGenerator:
   - name: acp-opa-policies
     files:
       - booking.rego=../../integrations/opa/policies/booking.rego
+      - pci.rego=../../integrations/opa/policies/packs/pci.rego
+      - hipaa.rego=../../integrations/opa/policies/packs/hipaa.rego
+      - sox.rego=../../integrations/opa/policies/packs/sox.rego
+      - eu_ai_act.rego=../../integrations/opa/policies/packs/eu_ai_act.rego
 
 labels:
   - pairs:

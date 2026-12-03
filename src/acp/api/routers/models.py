@@ -33,6 +33,14 @@ class ModelApprove(BaseModel):
     validation: dict = Field(default_factory=dict)
 
 
+class ModelEvaluation(BaseModel):
+    suite: str
+    metrics: dict[str, float]
+    # What was evaluated against and where the full report lives.
+    dataset_digest: str = ""
+    evidence: str = ""
+
+
 class TenantRegion(BaseModel):
     region: str
 
@@ -69,13 +77,50 @@ def approve_model(model_id: str, body: ModelApprove, session: Session = Depends(
     The person who registered the model cannot approve it."""
     try:
         row = model_inventory.approve(session, tenant_id=tenant.tenant_id, model_id=model_id,
-                                      approver=tenant.principal, validation=body.validation)
+                                      approver=tenant.principal, validation=body.validation,
+                                      settings=container.settings)
     except Exception as exc:
         raise http_error(exc) from exc
     audit_admin(container, session, tenant, event_type="ModelApproved", action="model.approve",
                 inputs={"model_id": row.id, "provider": row.provider, "name": row.name,
                         "version": row.version, "validation": row.validation})
     return model_inventory.to_dict(row)
+
+
+@router.post("/models/{model_id}/evaluations", status_code=201)
+def record_model_evaluation(model_id: str, body: ModelEvaluation,
+                            session: Session = Depends(get_session),
+                            tenant: TenantContext = Depends(require("models.register")),
+                            container: AppContainer = Depends(get_container)):
+    """Record an evaluation run against a model. Approval is refused until the
+    latest results meet the gates for the model's risk tier."""
+    try:
+        entry = model_inventory.record_evaluation(
+            session, tenant_id=tenant.tenant_id, model_id=model_id,
+            recorded_by=tenant.principal, **body.model_dump())
+        row = model_inventory.get(session, tenant.tenant_id, model_id)
+        gates = model_inventory.gate_status(container.settings, row)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise http_error(exc) from exc
+    audit_admin(container, session, tenant, event_type="ModelEvaluationRecorded",
+                action="model.evaluate",
+                inputs={"model_id": model_id, **entry, "gates_passed": gates["passed"]})
+    return {"evaluation": entry, "gates": gates}
+
+
+@router.get("/models/{model_id}/gates")
+def model_gates(model_id: str, session: Session = Depends(get_session),
+                tenant: TenantContext = Depends(require("models.read")),
+                container: AppContainer = Depends(get_container)):
+    try:
+        row = model_inventory.get(session, tenant.tenant_id, model_id)
+        return model_inventory.gate_status(container.settings, row)
+    except ValueError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    except Exception as exc:
+        raise http_error(exc) from exc
 
 
 @router.post("/models/{model_id}/retire")

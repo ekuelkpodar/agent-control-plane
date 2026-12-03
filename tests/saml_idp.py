@@ -41,7 +41,8 @@ class Idp:
 
     def response_xml(self, *, name_id="alice@example.test", attributes=None, issuer=IDP,
                      audience=SP, recipient=ACS, now=None, lifetime=300,
-                     in_response_to=None) -> etree._Element:
+                     in_response_to=None,
+                     assertion_in_response_to=None) -> etree._Element:
         now = now or utcnow()
         attrs = attributes if attributes is not None else {"tenant": ["tenant-a"],
                                                             "roles": ["agent_operator"]}
@@ -50,7 +51,9 @@ class Idp:
             + "".join(f"<saml:AttributeValue>{v}</saml:AttributeValue>" for v in vs)
             + "</saml:Attribute>" for k, vs in attrs.items())
         irt = f' InResponseTo="{in_response_to}"' if in_response_to else ""
-        xml = f'''<samlp:Response xmlns:samlp="{SAMLP}" xmlns:saml="{SAML}" ID="_r{uuid.uuid4().hex}" Version="2.0" IssueInstant="{_fmt(now)}" Destination="{recipient}"{irt}><saml:Issuer>{issuer}</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_a{uuid.uuid4().hex}" Version="2.0" IssueInstant="{_fmt(now)}"><saml:Issuer>{issuer}</saml:Issuer><saml:Subject><saml:NameID>{name_id}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="{_fmt(now + timedelta(seconds=lifetime))}" Recipient="{recipient}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="{_fmt(now - timedelta(seconds=5))}" NotOnOrAfter="{_fmt(now + timedelta(seconds=lifetime))}"><saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{_fmt(now)}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement>{attr_xml}</saml:AttributeStatement></saml:Assertion></samlp:Response>'''
+        confirmed = in_response_to if assertion_in_response_to is None else assertion_in_response_to
+        scd_irt = f' InResponseTo="{confirmed}"' if confirmed else ""
+        xml = f'''<samlp:Response xmlns:samlp="{SAMLP}" xmlns:saml="{SAML}" ID="_r{uuid.uuid4().hex}" Version="2.0" IssueInstant="{_fmt(now)}" Destination="{recipient}"{irt}><saml:Issuer>{issuer}</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_a{uuid.uuid4().hex}" Version="2.0" IssueInstant="{_fmt(now)}"><saml:Issuer>{issuer}</saml:Issuer><saml:Subject><saml:NameID>{name_id}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData NotOnOrAfter="{_fmt(now + timedelta(seconds=lifetime))}" Recipient="{recipient}"{scd_irt}/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="{_fmt(now - timedelta(seconds=5))}" NotOnOrAfter="{_fmt(now + timedelta(seconds=lifetime))}"><saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant="{_fmt(now)}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement>{attr_xml}</saml:AttributeStatement></saml:Assertion></samlp:Response>'''
         return etree.fromstring(xml.encode())
 
     def sign(self, element, key=None) -> None:

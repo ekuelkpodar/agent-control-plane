@@ -117,7 +117,8 @@ def test_comments_cannot_truncate_the_name_id(idp):
     ({"issuer": "https://rogue.example.test"}, "issuer"),
     ({"now": utcnow() - timedelta(hours=2)}, "expired"),
     ({"now": utcnow() + timedelta(hours=2)}, "not yet valid"),
-    ({"in_response_to": "_req1"}, "solicited"),
+    ({"in_response_to": "_req1", "assertion_in_response_to": ""}, "disagree"),
+    ({"in_response_to": "_req1", "assertion_in_response_to": "_other"}, "disagree"),
 ])
 def test_conditions_are_enforced(idp, kw, match):
     with pytest.raises(saml.SamlError, match=match):
@@ -197,6 +198,76 @@ def test_saml_cannot_grant_the_provisioner_role_or_unknown_roles(sso, idp):
     for roles in (["identity_provisioner"], ["nonsense"], []):
         r = _login(client, idp.make(attributes={"tenant": ["tenant-a"], "roles": roles}))
         assert r.status_code == 403, roles
+
+
+def _start_login(client):
+    """Follow GET /sso/saml/login as a browser would; returns (request id, cookie header)."""
+    import zlib
+    from base64 import b64decode
+    from urllib.parse import parse_qs, urlsplit
+
+    resp = client.get("/sso/saml/login?RelayState=dash", follow_redirects=False)
+    assert resp.status_code == 302
+    target = urlsplit(resp.headers["location"])
+    assert f"{target.scheme}://{target.netloc}{target.path}" == "https://idp.example.test/sso"
+    query = parse_qs(target.query)
+    assert query["RelayState"] == ["dash"]
+    xml = zlib.decompress(b64decode(query["SAMLRequest"][0]), -15)
+    request = etree.fromstring(xml)
+    assert request.get("AssertionConsumerServiceURL") == ACS
+    assert request.findtext("{urn:oasis:names:tc:SAML:2.0:assertion}Issuer") == SP
+    cookie = resp.headers["set-cookie"]
+    for flag in ("HttpOnly", "Secure", "SameSite=none", "Path=/sso/saml"):
+        assert flag.lower() in cookie.lower()
+    request_id = request.get("ID")
+    assert f"acp_saml_req={request_id}" in cookie
+    return request_id, {"Cookie": f"acp_saml_req={request_id}"}
+
+
+def _answer(client, root, headers=None):
+    return client.post("/sso/saml/acs", content=urlencode({"SAMLResponse": encode(root)}),
+                       headers={"Content-Type": "application/x-www-form-urlencoded",
+                                **(headers or {})})
+
+
+def test_sp_initiated_login_binds_the_answer_to_the_request_and_the_browser(sso, idp):
+    client = sso(saml_idp_sso_url="https://idp.example.test/sso", saml_allow_unsolicited=False)
+    with client:
+        # An unsolicited response is refused in this mode.
+        assert _answer(client, idp.make()).status_code == 401
+        # A response naming a request this service never issued is refused.
+        assert _answer(client, idp.make(in_response_to="_forged"),
+                       {"Cookie": "acp_saml_req=_forged"}).status_code == 401
+
+        # The right request, delivered through a different browser (login CSRF).
+        request_id, cookie = _start_login(client)
+        assert _answer(client, idp.make(in_response_to=request_id)).status_code == 401
+        # ...and that attempt consumed the request: it cannot be answered later.
+        assert _answer(client, idp.make(in_response_to=request_id), cookie).status_code == 401
+
+        request_id, cookie = _start_login(client)
+        ok = _answer(client, idp.make(in_response_to=request_id), cookie)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["principal"] == "alice@example.test"
+        # A second answer to the same request is refused (single use).
+        assert _answer(client, idp.make(in_response_to=request_id), cookie).status_code == 401
+
+
+def test_sp_initiated_request_expires(sso, idp, monkeypatch):
+    client = sso(saml_idp_sso_url="https://idp.example.test/sso", saml_request_ttl_seconds=60)
+    with client:
+        request_id, cookie = _start_login(client)
+        import acp.api.routers.sso as sso_router
+
+        real = sso_router.utcnow
+        monkeypatch.setattr(sso_router, "utcnow", lambda: real() + timedelta(seconds=120))
+        assert _answer(client, idp.make(in_response_to=request_id, now=real() + timedelta(seconds=120)),
+                       cookie).status_code == 401
+
+
+def test_sp_initiated_login_needs_the_idp_url(sso):
+    with sso() as client:
+        assert client.get("/sso/saml/login", follow_redirects=False).status_code == 404
 
 
 def test_saml_not_configured_is_404(tmp_path):

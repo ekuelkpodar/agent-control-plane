@@ -135,6 +135,11 @@ class Settings(BaseSettings):
     # Models must be approved in the inventory before agents may use them.
     # Always enforced in production.
     require_model_approval: bool = Field(default=False)
+    # Evaluation gates: thresholds a model must have met, by risk tier, before
+    # it can be approved. JSON, e.g.
+    #   {"high": {"task_success": {"min": 0.95}, "harmful_output_rate": {"max": 0.01}}}
+    # A tier inherits the gates of the tiers below it.
+    model_evaluation_gates: str = Field(default="")
     # Region this deployment runs in. Tenants pinned to another region are refused.
     region: str = Field(default="")
 
@@ -200,6 +205,11 @@ class Settings(BaseSettings):
     saml_idp_cert_file: str = Field(default="")  # PEM, one or more pinned signing certificates
     saml_sp_entity_id: str = Field(default="")
     saml_acs_url: str = Field(default="")
+    # SP-initiated sign-on: where GET /sso/saml/login sends the browser.
+    saml_idp_sso_url: str = Field(default="")
+    # False: only responses to a request this service issued are accepted.
+    saml_allow_unsolicited: bool = Field(default=True)
+    saml_request_ttl_seconds: int = Field(default=300)
     saml_tenant_attribute: str = Field(default="tenant")
     saml_roles_attribute: str = Field(default="roles")
     saml_role_map: str = Field(default="")

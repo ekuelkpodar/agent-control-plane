@@ -24,7 +24,15 @@ from acp.core.container import AppContainer, build_container
 from acp.core.errors import ACPError
 from acp.core.utils import utcnow
 from acp.db import bind_tenant
-from acp.db.models import AuditChainHead, AuditPayload, AuthFailure, Event, Task, Tenant
+from acp.db.models import (
+    AuditChainHead,
+    AuditPayload,
+    AuthFailure,
+    Event,
+    SamlAssertionSeen,
+    Task,
+    Tenant,
+)
 from acp.events import relay_outbox
 from acp.governance import spool
 from acp.orchestrator import service as orch
@@ -186,6 +194,8 @@ def apply_retention(container: AppContainer) -> dict:
                                            AuditPayload.tenant_id.not_in(held))).rowcount
         # Shared auth-throttle counters older than an hour are of no use.
         session.execute(delete(AuthFailure).where(AuthFailure.window < int(time.time() // 60) - 60))
+        # SAML replay cache and pending sign-on requests past their expiry.
+        session.execute(delete(SamlAssertionSeen).where(SamlAssertionSeen.expires_at < utcnow()))
         if cfg.event_retention_days > 0:
             cutoff = utcnow() - timedelta(days=cfg.event_retention_days)
             out["events"] = session.execute(

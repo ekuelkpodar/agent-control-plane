@@ -15,8 +15,9 @@ from the exact bytes that were digested, so content placed outside the signed
 element (signature wrapping) or hidden by comments cannot influence the result.
 
 Issuer, audience, recipient, validity window and one-time use (replay cache)
-are then enforced. Unsolicited responses only: an InResponseTo is refused
-because this service provider sends no AuthnRequest to match it against.
+are then enforced. A solicited response reports the AuthnRequest it answers
+(``in_response_to``, read from the signed assertion); the caller checks that
+the request was issued here, is unused and belongs to this browser.
 
 lxml provides parsing and canonicalisation; ``cryptography`` verifies.
 This code has been tested against its own signer and hostile variants of those
@@ -79,6 +80,8 @@ class SamlIdentity:
     attributes: dict[str, list[str]] = field(default_factory=dict)
     not_on_or_after: datetime | None = None
     session_not_on_or_after: datetime | None = None
+    # The AuthnRequest this answers (from the signed subject confirmation), or "".
+    in_response_to: str = ""
 
 
 def _etree():
@@ -261,8 +264,6 @@ def verify_response(saml_response_b64: str, *, idp_keys: list, idp_entity_id: st
     status = root.find("samlp:Status/samlp:StatusCode", NS)
     if status is None or status.get("Value") != SUCCESS:
         raise SamlError("the identity provider did not report success")
-    if root.get("InResponseTo"):
-        raise SamlError("solicited responses are not accepted (no AuthnRequest was sent)")
     if root.get("Destination") and root.get("Destination") != acs_url:
         raise SamlError("response destination is not this service provider")
 
@@ -301,18 +302,26 @@ def verify_response(saml_response_b64: str, *, idp_keys: list, idp_entity_id: st
     if not name_id:
         raise SamlError("assertion has no NameID")
     confirmed = False
+    in_response_to = ""
     for conf in subject.findall("saml:SubjectConfirmation", NS):
         data = conf.find("saml:SubjectConfirmationData", NS)
         if conf.get("Method") != BEARER or data is None:
             continue
-        if data.get("InResponseTo") or data.get("Recipient") != acs_url:
+        if data.get("Recipient") != acs_url:
             continue
         expires = _time(data.get("NotOnOrAfter"))
         if expires is None or now - skew >= expires:
             continue
         confirmed = True
+        in_response_to = data.get("InResponseTo") or ""
+        break
     if not confirmed:
         raise SamlError("no valid bearer subject confirmation for this service provider")
+    # The response element may be unsigned, so its InResponseTo is only a hint:
+    # the value that counts is the one inside the signed assertion, and the two
+    # must not disagree. The caller decides whether that request was ours.
+    if (root.get("InResponseTo") or "") != in_response_to:
+        raise SamlError("InResponseTo of the response and of the assertion disagree")
 
     attributes: dict[str, list[str]] = {}
     for attr in assertion.findall("saml:AttributeStatement/saml:Attribute", NS):
@@ -326,7 +335,39 @@ def verify_response(saml_response_b64: str, *, idp_keys: list, idp_entity_id: st
         assertion_id=assertion_id, name_id=name_id, issuer=idp_entity_id,
         attributes=attributes, not_on_or_after=not_on_or_after,
         session_not_on_or_after=_time(authn.get("SessionNotOnOrAfter")) if authn is not None
-        else None)
+        else None, in_response_to=in_response_to)
+
+
+def authn_request(sp_entity_id: str, acs_url: str, destination: str,
+                  now: datetime | None = None) -> tuple[str, bytes]:
+    """An AuthnRequest for the HTTP-Redirect binding. Returns (request id, XML)."""
+    import secrets
+    from xml.sax.saxutils import escape, quoteattr
+
+    request_id = "_" + secrets.token_hex(20)
+    issued = (now or utcnow()).strftime("%Y-%m-%dT%H:%M:%SZ")
+    xml = (
+        f'<samlp:AuthnRequest xmlns:samlp="{SAMLP}" xmlns:saml="{SAML}" '
+        f'ID="{request_id}" Version="2.0" IssueInstant="{issued}" '
+        f'Destination={quoteattr(destination)} '
+        'ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" '
+        f'AssertionConsumerServiceURL={quoteattr(acs_url)}>'
+        f'<saml:Issuer>{escape(sp_entity_id)}</saml:Issuer>'
+        '</samlp:AuthnRequest>')
+    return request_id, xml.encode()
+
+
+def redirect_url(idp_sso_url: str, request_xml: bytes, relay_state: str = "") -> str:
+    """HTTP-Redirect binding: raw DEFLATE, base64, URL-encoded."""
+    import zlib
+    from urllib.parse import urlencode
+
+    deflater = zlib.compressobj(9, zlib.DEFLATED, -15)
+    packed = deflater.compress(request_xml) + deflater.flush()
+    params = {"SAMLRequest": base64.b64encode(packed).decode()}
+    if relay_state:
+        params["RelayState"] = relay_state
+    return idp_sso_url + ("&" if "?" in idp_sso_url else "?") + urlencode(params)
 
 
 def sp_metadata(sp_entity_id: str, acs_url: str) -> str:
