@@ -35,8 +35,13 @@ still not covered.
   allow-list; sandboxed subprocess tool runtime.
 - Model inventory with independent approval; tenant region pinning; agent
   drift monitoring.
-- SAML 2.0 service provider (IdP-initiated); SCIM 2.0 Users and Groups;
-  `identity_provisioner` role.
+- SAML 2.0 service provider (IdP- and SP-initiated); SCIM 2.0 Users and
+  Groups; `identity_provisioner` role.
+- Regulatory policy packs for OPA (PCI DSS, HIPAA, SOX, EU AI Act), enabled
+  per tenant.
+- MCP tool runtime (Streamable HTTP, `tools/call`) with definition pinning.
+- Evaluation gates on model approval.
+- Qualification kit (`scripts/validation_kit.py`) and fault-injection tests.
 - TLS and mutual TLS on the API listener; client certificates to OPA and Vault.
 - Helm chart; FIPS image (`Dockerfile.fips`) and `acp-admin fips-check`;
   air-gap bundle scripts; `scripts/smoke_test.py`.
@@ -48,14 +53,21 @@ still not covered.
   multi-threaded server.
 - Database guards failed on a fresh `alembic upgrade head` once the models
   described tables newer than the guard migration.
+- HTTP tools resolved the hostname again after the egress check; they now
+  connect to the checked address.
+- An event bus outage failed the request that produced the event; the event
+  now stays in the outbox for the worker.
+- Expired SAML replay-cache rows were never removed.
 - The base image carried a fixable high-severity OS advisory; images now apply
   distribution security updates at build.
 
 ### Verified in CI (see the `ci` workflow)
-Tests against real OPA, PostgreSQL 16 and Vault (Transit, KV, database dynamic
-credentials); the image build and scan; a Helm install into a kind cluster
-followed by the smoke test; the air-gap bundle round trip; the FIPS image
-build. Not run: the release workflow (needs a version tag).
+Tests against real OPA (including the policy packs), PostgreSQL 16 and Vault
+(Transit, KV, database dynamic credentials); the image build and scan; a Helm
+install into a kind cluster followed by the smoke test, the qualification
+protocol and checks that the chart's network policies block what they should;
+the air-gap bundle round trip; the FIPS image build. Not run: the release
+workflow (needs a version tag).
 
 ## [0.2.0] — Regulated-environment hardening
 

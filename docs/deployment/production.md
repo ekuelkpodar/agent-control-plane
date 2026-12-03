@@ -59,6 +59,15 @@ Run OPA next to the API (sidecar in the manifests) loaded with
 the loaded Rego, so an audit entry identifies the policy that decided. OPA
 unreachable means deny.
 
+Regulatory packs ship in `integrations/opa/policies/packs/`: `pci`, `hipaa`,
+`sox` and `eu_ai_act`. A tenant switches them on in its policy
+(`PUT /api/v1/policies {"content": {"packs": ["pci", "hipaa"]}}`). Each pack's
+header lists the tool metadata it reads (for example `data_classes`,
+`pci_scope`, `baa`, `financial_reporting`); label your tools accordingly.
+Enabling a pack that OPA has not loaded, or enabling any pack without OPA,
+denies every action for that tenant rather than skipping the control. Read a
+pack before you rely on it and adapt it with your compliance owner.
+
 ## 5. Audit checkpoints
 
 Set `ACP_AUDIT_CHECKPOINT_DIR` to a mount of non-rewritable storage (object
@@ -170,8 +179,12 @@ OIDC is configured in section 3. For SAML set `ACP_SAML_IDP_ENTITY_ID`,
 `/sso/saml/metadata`. A verified assertion posted to `/sso/saml/acs` returns a
 credential valid for `ACP_SAML_SESSION_MINUTES`. Tenant and roles come from the
 `tenant` and `roles` attributes (names configurable; map IdP groups with
-`ACP_SAML_ROLE_MAP`). Only IdP-initiated sign-on with signed, unencrypted
-assertions is accepted. Read the SAML note in `SECURITY.md` before enabling it.
+`ACP_SAML_ROLE_MAP`). Assertions must be signed and unencrypted. Set
+`ACP_SAML_IDP_SSO_URL` to let users start at `GET /sso/saml/login`: the request
+is single use, expires after `ACP_SAML_REQUEST_TTL_SECONDS` and is bound to the
+browser that started it. With `ACP_SAML_ALLOW_UNSOLICITED=false` only answers
+to such a request are accepted (no IdP-initiated sign-on). Read the SAML note
+in `SECURITY.md` before enabling it.
 
 For SCIM, mint a key with role `identity_provisioner` and give it to the IdP as
 the bearer token for `https://<host>/scim/v2`. With `ACP_SCIM_ENFORCED=true`,
@@ -197,6 +210,10 @@ from group membership.
 - Register each model (`POST /api/v1/models`) and have someone else approve it
   (`POST /api/v1/models/{id}/approve`). Production refuses to activate or run
   an agent on a model that is not approved.
+- `ACP_MODEL_EVALUATION_GATES` makes approval conditional on evidence, by risk
+  tier: `{"high": {"task_success": {"min": 0.95}, "harmful_output_rate": {"max": 0.01}}}`.
+  Record runs with `POST /api/v1/models/{id}/evaluations`; `GET .../gates` shows
+  what is still open. A tier inherits the gates of the tiers below it.
 - `ACP_REGION` names the region this deployment runs in. Pin a tenant with
   `PUT /api/v1/tenant/region` (platform_admin): other regions then refuse it,
   and its models and HTTP tools must declare the same region.
@@ -207,6 +224,16 @@ from group membership.
   `ACP_TOOL_SANDBOX_ALLOWED_MODULES`. For credentials that should exist for one
   call only, give the tool `auth: {"vault": {"dynamic": "database/creds/<role>"}}`
   and allow the path prefix in `ACP_VAULT_DYNAMIC_PATHS`.
+- A tool on a remote MCP server is registered with
+  `metadata: {"mcp": {"url": ..., "tool": ..., "definition_sha256": ...}, "egress": {"allowed_hosts": [...]}}`.
+  Set the digest (of the tool's name, description and input schema as you
+  reviewed them) so a server that later changes the tool is refused.
+
+### Qualification
+
+`scripts/validation_kit.py <url> <platform-admin-key>` runs the installation
+and operational qualification protocol against the deployment and writes a
+record to sign. See `docs/compliance/validation.md`.
 
 ## 14. Upgrading
 

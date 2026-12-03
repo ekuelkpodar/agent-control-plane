@@ -192,6 +192,11 @@ jobs:
           kubectl -n acp port-forward svc/acp-api 18000:8000 &
           sleep 5
           python3 scripts/smoke_test.py http://localhost:18000 ci-bootstrap-key-0123456789abcdef
+          # The qualification protocol (IQ/OQ). The cluster is a throwaway with a
+          # bootstrap key, so installation findings are reported, not fatal.
+          python3 scripts/validation_kit.py http://localhost:18000 \
+            ci-bootstrap-key-0123456789abcdef --iq-advisory --out validation-report
+          cat validation-report.md
           # The decisions above came from the OPA sidecar, not the built-in evaluator.
           kubectl -n acp logs deployment/acp-api -c opa --tail=200 | grep -c "Received request" || true
       # The chart's NetworkPolicies, observed rather than assumed: the API is

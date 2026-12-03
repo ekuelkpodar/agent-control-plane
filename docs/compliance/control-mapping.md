@@ -31,6 +31,11 @@ this project. Framework references are indicative.
 | Ongoing monitoring | SR 11-7; EU AI Act Art. 72; NIST AI RMF MEASURE | Behavioural drift (tool use, denial and failure rates) against a baseline, recorded on the ledger | `DriftDetected`; `GET /agents/{id}/drift` |
 | Data residency | GDPR Ch. V; sector localisation rules | A tenant pinned to a region is refused by deployments in another; models and HTTP tools carry regions | `tests/security/test_models_residency.py` |
 | Transmission security | SOC 2 CC6.7; ISO A.8.20; HIPAA §164.312(e); PCI DSS 4.2 | TLS and optional client-certificate verification on the listener; TLS/mTLS to OPA and Vault; production refuses to start without TLS or a declared terminator | `tests/security/test_mtls.py`; `/admin/posture` |
+| Regulation-specific rules | PCI DSS 3.4, 7.2; 45 CFR 164.308(b), 164.502; SOX 404; EU AI Act Art. 5, 14 | Rego packs enabled per tenant; an enabled pack that is missing denies | `opa test integrations/opa/policies`; `PolicyEvaluated` entries with `pack.*` refs |
+| Model validation evidence | SR 11-7; ISO/IEC 42001 A.6.2.4 | Approval refused until recorded evaluation results meet the thresholds for the risk tier | `ModelEvaluationRecorded`; `GET /models/{id}/gates` |
+| Third-party tool integrity | OWASP LLM03, LLM06; ISO A.5.19 | Remote MCP tools pinned to the reviewed definition; changed tools refused | `tests/security/test_tool_runtime.py` |
+| Resilience of controls | SOC 2 CC7.5, A1.2; DORA Art. 11 | Each dependency failing mid-request leads to denial, not an unrecorded action | `tests/security/test_fault_injection.py` |
+| Computerised system validation | 21 CFR 11.10(a); EU GMP Annex 11; GAMP 5 | Scripted IQ/OQ protocol with a signable record; PQ template | `scripts/validation_kit.py`; `docs/compliance/validation.md` |
 | Tool containment | ISO A.8.22, A.8.23; OWASP LLM06 | Deny-by-default egress per tool and per deployment, private-address refusal, no redirects; process sandbox with resource limits and no network | `tests/security/test_tool_runtime.py` |
 
 ## Operator responsibilities

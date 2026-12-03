@@ -504,7 +504,7 @@ Section 9 is kept as written for v0.2.0. This section supersedes 9.3 and 9.4.
 | Per-tool egress allowlists, sandbox | Done. The sandbox is process-level, not a microVM. |
 | Model inventory, drift monitoring | Done. Drift is behavioural (tool use, denial and failure rates), not output quality. |
 | mTLS | Done on the API listener and towards OPA and Vault. |
-| SAML and SCIM | Done: IdP-initiated SAML with signed assertions, SCIM Users and Groups. Tested against this repository's own test IdP only. |
+| SAML and SCIM | Done: IdP- and SP-initiated SAML with signed assertions, SCIM Users and Groups. Tested against this repository's own test IdP only. |
 | FIPS build | A UBI-based image and a P-256 path; CI builds it and the self-check passes with the OpenSSL FIPS provider forced on. Not run on a FIPS-mode host; not assessed. |
 | Data residency | Done at the control plane. Physical location of data is the operator's infrastructure. |
 | Helm chart, air-gapped install | Chart installed in CI; bundle built, checksum-verified, loaded and tamper-tested in CI. No real disconnected install has been performed. |
@@ -514,9 +514,14 @@ Section 9 is kept as written for v0.2.0. This section supersedes 9.3 and 9.4.
 - Penetration test, SOC 2, ISO 27001 and an auditor's review of the control
   mapping need an independent third party. `docs/security/assessment-readiness.md`
   prepares for them; it does not replace them.
-- From section 5: regime policy packs, MCP integration, evaluation gates on
-  model output quality, SPIFFE workload identity, fault-injection tests and a
-  validation kit (IQ/OQ/PQ) are not implemented.
+- From section 5, done after the first 0.3 pass: regime policy packs (PCI
+  DSS, HIPAA, SOX, EU AI Act), MCP tools, evaluation gates on model approval,
+  fault-injection tests, and an IQ/OQ kit with a PQ template.
+- Still not implemented: SPIFFE workload identity (the HTTP server used does
+  not expose the client certificate to the application, so a certificate
+  cannot yet be mapped to a principal), a cloud-KMS adapter other than through
+  Vault, SAML single logout and encrypted assertions, revocation checking of
+  the timestamp authority's certificate, and monitoring of output quality.
 
 ### 10.3 Verification limits
 
@@ -524,7 +529,11 @@ Section 9 is kept as written for v0.2.0. This section supersedes 9.3 and 9.4.
   written for this project and tested against hostile inputs produced here.
   They have not had independent review or been run against a commercial IdP
   or a public timestamp authority.
-- The kind cluster's default network plugin does not enforce NetworkPolicy,
-  so the chart's policies are schema-valid but their effect is unobserved.
+- The chart's network policies are observed in the CI cluster (the API is
+  unreachable from outside the ingress namespace; an API pod cannot open a
+  port the chart does not list). Other network plugins were not tried.
+- The MCP client was tested against a fake server written here, and the
+  policy packs against inputs written here; neither has met a third-party
+  system or a compliance reviewer.
 - The release workflow (signing, provenance, SBOM publication) is unexercised.
 

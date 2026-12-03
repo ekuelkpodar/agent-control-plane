@@ -314,6 +314,7 @@ and the delegation scope.
 |---|---|---|
 | `POST /models`, `GET /models` | `models.register` / `models.read` | Model inventory. |
 | `POST /models/{id}/approve` `{validation}`, `POST /models/{id}/retire` | `models.approve` | Independent approval (not by the registrant); retirement. |
+| `POST /models/{id}/evaluations` `{suite, metrics, dataset_digest, evidence}`, `GET /models/{id}/gates` | `models.register` / `models.read` | Evaluation results and the gates they must meet before approval. |
 | `GET /agents/{id}/drift?window_hours=&baseline_days=` | `agents.read` | Recent behaviour against the agent's baseline. |
 | `GET /tenant/region`, `PUT /tenant/region` `{region}` | `ops.read` / platform_admin | Data-residency pin. A pinned tenant gets `421` from other regions. |
 | `PUT /policies` `{..., "mode": "shadow"}` | `policies.manage` | Store a candidate bundle that is evaluated, not enforced. |
@@ -326,12 +327,20 @@ Outside `/api/v1`:
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `POST /sso/saml/acs` (form field `SAMLResponse`) | the signed assertion | Returns `{api_key, expires_at, principal, tenant_id, role}`. |
+| `GET /sso/saml/login?RelayState=` | none | SP-initiated sign-on: redirects to the IdP with an AuthnRequest. |
 | `GET /sso/saml/metadata` | none | Service-provider metadata. |
 | `/scim/v2/Users`, `/scim/v2/Groups`, `/scim/v2/ServiceProviderConfig` | API key with role `identity_provisioner` | SCIM 2.0 provisioning. |
 
 Command line: `acp-audit-verify` (offline ledger verification, with
 `--tsa-certs`), `acp-admin upgrade-from-0.1 | verify-legacy-archive | reseal |
-fips-check`, `scripts/smoke_test.py`.
+fips-check`, `scripts/smoke_test.py`, `scripts/validation_kit.py`.
+
+Tool runtimes are chosen by metadata: `http` (an HTTP API), `mcp` (a tool on a
+remote MCP server), `sandbox` (a Python entry point in a subprocess), otherwise
+a built-in function. `http` and `mcp` need `egress.allowed_hosts`.
+
+Tenant policy key `packs` (a list) switches regulatory Rego packs on; see
+`integrations/opa/policies/packs/`.
 
 ## 9. Events (selective event sourcing)
 

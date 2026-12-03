@@ -55,17 +55,26 @@ security boundary**: every property below is enforced by the control plane.
   reviewed by an auditor. Only you can commission these.
   `docs/security/assessment-readiness.md` lists what an assessor will need.
 - **SAML** was tested against this repository's own test identity provider and
-  hostile variants of its messages, not against a commercial IdP. It accepts
-  IdP-initiated responses only and no encrypted assertions. Have it reviewed
-  before relying on it; OIDC remains the better-trodden path.
+  hostile variants of its messages, not against a commercial IdP. It does not
+  accept encrypted assertions and does not sign its AuthnRequests. Have it
+  reviewed before relying on it; OIDC remains the better-trodden path.
 - **Trusted timestamps** are trusted by pinning the authority's certificate.
   There is no revocation checking of that certificate.
 - **Tool sandbox** is process-level (separate process, empty environment,
   rlimits, network namespace). It is not a microVM. For untrusted code set a
   sandboxed `runtimeClassName` (gVisor, Kata) as well.
-- **HTTP tool egress** checks the resolved address before connecting; a DNS
-  answer that changes between check and connect is not defended in-process.
-  Keep the network policy as the backstop.
+- **HTTP and MCP tool egress** connects to the address that passed the check,
+  so DNS rebinding is not usable against it. The network policy is still the
+  control for anything that does not go through the tool runtime (sandboxed
+  code that is allowed network access, for example).
+- **MCP** support is a client for `tools/call` over Streamable HTTP, tested
+  against this repository's own fake server, not against third-party MCP
+  servers. A tool's result is untrusted text: pinning the definition stops a
+  changed description, not a malicious answer.
+- **Policy packs** (PCI DSS, HIPAA, SOX, EU AI Act) enforce what you declare in
+  tool metadata and tenant policy. They are a starting point written by the
+  authors, not a legal interpretation, and a tool that is mislabelled is not
+  caught.
 - **Redaction** of free text is pattern-based and best effort. Use strict mode
   (allow-list) for the plaintext event log, mark sensitive fields with
   `x-sensitive`, and plug a detector in for your data types.
@@ -76,8 +85,10 @@ security boundary**: every property below is enforced by the control plane.
   backups physically live is your infrastructure's job.
 - **Drift monitoring** watches behaviour (tool use, denial and failure rates),
   not output quality.
-- **No workload identity (SPIFFE)**, no SCIM bulk or complex filters, no
-  SP-initiated SAML.
+- **Evaluation gates** check that recorded results meet your thresholds. The
+  control plane does not run the evaluation or judge its quality.
+- **No workload identity (SPIFFE)**, no cloud-KMS adapter other than through
+  Vault, no SCIM bulk or complex filters, no SAML single logout.
 
 See `docs/compliance/control-mapping.md` for the split between what the
 software enforces and what the operator must do, and
