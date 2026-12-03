@@ -4,6 +4,21 @@ Phases run from research → MVP → enterprise. Each phase lists features,
 engineering complexity, dependencies, risks, and the expected outcome.
 See `docs/research/` for the evidence behind these sequencing choices.
 
+## Status note (v0.2.0)
+
+The regulated-environment audit (`docs/research/regulated-enterprise-readiness.md`)
+resequenced this roadmap: identity, tenant isolation, approval integrity and
+audit evidence moved ahead of new features and shipped in v0.2.0. Some items
+below described as part of the MVP were not actually present in v0.1; section 9
+of the audit is the accurate record. Next, in order:
+
+1. KMS/HSM signer adapter and RFC 3161 time-stamping for checkpoints.
+2. Signed policy bundles with shadow evaluation; approval escalation and delegation.
+3. Dynamic secrets, per-tool egress allowlists, sandboxed tool runtime.
+4. Model inventory, evaluation gates, drift monitoring.
+5. SAML/SCIM, Helm chart, air-gapped install, fault-injection tests.
+6. Independent penetration test, then SOC 2 / ISO 27001 for any hosted offering.
+
 ## Phase 0 — Research ✅ (done, 2026-09-14)
 
 Market, competitive/product, architecture, technology, Kubernetes-comparison,

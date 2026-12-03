@@ -278,11 +278,24 @@ flowchart TB
 - **Audit ledger** — hash-chained, Ed25519-signed, append-only; agents and
   tools have no write access.
 - **Multi-tenancy** — tenant-scoped everything (registries, policies,
-  budgets, audit chains); `X-Tenant-ID` scoping; Postgres RLS.
+  budgets, audit chains); tenant taken from the credential; Postgres
+  row-level security under a non-owner database role.
 - **Model abstraction** — route, don't proxy: adapter interface across
   OpenAI, Anthropic, Google, Bedrock, OpenRouter, Ollama.
 - **Observability** — OpenTelemetry traces/metrics/logs with decision
   provenance attributes; Prometheus/Grafana ready.
+
+## Regulated environments
+
+Version 0.2 replaced header-asserted identity with verified credentials and
+hardened the audit, approval and deployment paths. Start with:
+
+- [SECURITY.md](SECURITY.md) — what is enforced, where it is tested, and what is not provided.
+- [docs/deployment/production.md](docs/deployment/production.md) — keys, database roles, OIDC, OPA, checkpoints, verification.
+- [docs/compliance/control-mapping.md](docs/compliance/control-mapping.md) — control mapping and operator responsibilities.
+- [docs/research/regulated-enterprise-readiness.md](docs/research/regulated-enterprise-readiness.md) — the audit that drove the changes, with per-finding status.
+
+No third-party assessment or certification has been performed.
 
 ## Quick start
 
@@ -322,8 +335,9 @@ API:
 
 ## API overview
 
-Base URL: `/api/v1`. Auth: `Authorization: Bearer <API key>` +
-`X-Tenant-ID: <tenant>`. Full contract in
+Base URL: `/api/v1`. Auth: `Authorization: Bearer <credential>` — a
+per-principal API key or an OIDC token; tenant and role come from the
+credential, not from headers. Full contract in
 [docs/api-reference.md](docs/api-reference.md).
 
 | Endpoint | Purpose |

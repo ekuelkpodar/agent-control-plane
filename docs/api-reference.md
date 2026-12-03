@@ -10,26 +10,32 @@ ASGI entrypoint: `acp.api:app` (i.e. `uvicorn acp.api:app`).
 
 ## 1. Authentication & tenancy
 
-Every `/api/v1` request requires:
+Every `/api/v1` request carries `Authorization: Bearer <credential>`. The
+tenant, principal and role come **from the credential**; no header can assert
+them.
 
-| Header | Required | Purpose |
-|---|---|---|
-| `Authorization: Bearer <ACP_API_KEY>` | yes | Service credential. Wrong/missing → `401`. |
-| `X-Tenant-ID: <tenant>` | yes (unless `ACP_REQUIRE_TENANT_HEADER=false`) | Tenant scope. Missing → `400`. |
-| `X-Principal: <name>` | no | Human/service principal recorded in audit actors. |
-| `X-Role: <role>` | no | RBAC role for `*/invoke` and approval decisions (see §8). |
-| `X-Correlation-ID: <id>` | no | Propagated through tasks, events, audit, and traces. |
+| Credential | Identity it yields |
+|---|---|
+| Per-principal API key (`acp_<id>_<secret>`, minted by `POST /api-keys`) | The key's tenant, principal and role. Stored hashed; may expire; revocable. |
+| OIDC bearer token (when `ACP_OIDC_*` is configured) | `sub`, tenant claim and mapped roles from a signature-, issuer-, audience- and expiry-checked token. |
+| Bootstrap key (`ACP_API_KEY`, if `ACP_BOOTSTRAP_KEY_ENABLED`) | `platform_admin`. The only credential for which `X-Tenant-ID` selects the tenant. For provisioning only. |
 
-**Tenant isolation is enforced on every query.** Any access to a resource that
-exists in another tenant returns `403` and emits a `SecurityViolationDetected`
-audit event (never a `404` that would leak existence — the violation is denied
-and recorded). Row-level scoping is applied in the service layer on every read
-and write; there is no ambient cross-tenant access path.
+`X-Role` and `X-Principal` are ignored. `X-Tenant-ID` is ignored for
+per-principal keys and OIDC tokens. `X-Correlation-ID` is propagated through
+tasks, events, audit and traces. Repeated failed authentication from one
+client address returns `429`.
 
-**No ambient agent authority.** Tool invocation never inherits ambient
-permissions: the caller must name the executing agent (`agent_id`), and the
-control plane mints a narrow, short-lived delegation (single tenant + agent +
-tool [+ task], 15 min TTL) for that call. See §5.
+`GET /whoami` returns the authenticated identity.
+
+**Tenant isolation** is applied in the service layer on every query and, on
+Postgres, by row-level security bound to the authenticated tenant. Access to
+another tenant's resource returns `403` and emits `SecurityViolationDetected`.
+
+**No ambient agent authority.** A tool call names the executing agent; the
+control plane issues a short-lived EdDSA delegation token (subject = the
+authenticated caller, actor = the agent, scoped to tenant + tool [+ task]),
+records it, and denies any token it has no record of or has revoked. Public
+keys: `GET /.well-known/jwks.json`.
 
 ## 2. Conventions
 
@@ -160,8 +166,8 @@ approved (`409`) and its task is denied.
 | Method & path | Description |
 |---|---|
 | `GET /api/v1/approvals?task_id=` | List approvals (tenant-scoped); optional per-task filter. |
-| `POST /api/v1/approvals/{id}/approve` | Body: `{decided_by, note?}`. → `200` approval (`status: "approved"`). Requires an approval-capable role (see §8). |
-| `POST /api/v1/approvals/{id}/reject` | Body: `{decided_by, note?}`. → `200` (`status: "rejected"`); the task is denied on next execute. |
+| `POST /api/v1/approvals/{id}/approve` | Body: `{note?}`. The approver is the authenticated caller. The requester may not approve their own request (`403`). With N-of-M configured the approval stays `requested` until enough distinct approvers have approved. Requires `approvals.decide`. |
+| `POST /api/v1/approvals/{id}/reject` | Body: `{note?}`. → `200` (`status: "rejected"`); one rejection is final and the task is denied on next execute. |
 
 **Approval object (evidence):**
 ```json
@@ -264,14 +270,43 @@ cost-ratio uplift. Levels: `low < 25 ≤ medium < 50 ≤ high < 75 ≤ critical`
 
 ## 8. RBAC / ABAC
 
-Roles (via `X-Role`, default `viewer`; unknown roles → `403`):
-`platform_admin` (all), `tenant_admin`, `agent_operator`, `approver`,
-`auditor`, `viewer` (read-only). Approval decisions require
-`approvals.decide` (`approver`, `tenant_admin`, `platform_admin`); other roles
-get `403` and the attempt is audited as `PermissionDenied`.
-ABAC additionally checks: agent `max_risk_level` vs tool `risk_class`, agent
-`clearance` vs data classification, and delegation scope intersection
-(user-delegable ∩ agent-granted ∩ task-scoped ∩ policy-allowed).
+The role comes from the credential. Every route requires a permission; a
+denial returns `403` and is audited as `PermissionDenied`.
+
+| Role | Can |
+|---|---|
+| `platform_admin` | Everything, including the global kill switch, `/admin/posture`, and minting keys for any tenant. |
+| `tenant_admin` | Manage the tenant: agents, tools, tasks, policies, budgets, API keys, approvals, audit (incl. evidence, erasure, legal hold), tenant/agent kill switch. |
+| `agent_operator` | Create/update/activate agents, run tasks, invoke tools, agent kill switch. Cannot register tools, decide approvals, validate agents or manage keys. |
+| `approver` | Read and decide approvals; read audit. |
+| `auditor` | Read-only everywhere, plus audit export and evidence payloads. |
+| `viewer` | Read agents, tools, tasks. |
+
+Independent of role: nobody approves their own request, and nobody validates
+an agent they created.
+
+ABAC additionally checks agent `max_risk_level` against tool `risk_class`,
+and the delegation scope.
+
+## 8a. Administration and audit endpoints
+
+| Endpoint | Permission | Purpose |
+|---|---|---|
+| `POST /api-keys` `{principal, role, description?, ttl_days?, tenant_id?}` | `apikeys.manage` | Mint a key. The secret is returned once. Cannot grant a role above the caller's. |
+| `GET /api-keys`, `DELETE /api-keys/{id}` | `apikeys.read` / `apikeys.manage` | List / revoke. |
+| `GET /policies`, `PUT /policies` | `policies.read` / `policies.manage` | Tenant policy (tool allow/deny lists, thresholds). Versioned and audited. |
+| `GET /killswitch`, `POST /killswitch` `{scope, engaged, agent_id?, reason}` | `killswitch.read` / `killswitch.{agent,tenant,global}` | Emergency stop, checked before every tool call. |
+| `POST /agents/{id}/validate` | `agents.validate` | Independent validation; required before activation when `ACP_REQUIRE_AGENT_VALIDATION` (always in production). |
+| `POST /tasks/{id}/execute?mode=async` | `tasks.execute` | Queue for the worker (`202`); default is inline. |
+| `POST /tools/{id}/invoke` `{agent_id, args, approval_id?}` | `tools.invoke` | Arguments are validated against the tool's JSON schema. If approval is required: `202` with an `approval_id`; after approval, repeat the identical call with that `approval_id` (single use, bound to tool + agent + args). |
+| `GET /audit/verify` | `audit.read` | Verify chain, signatures, sequence, head and checkpoints. |
+| `GET /audit/keys` | `audit.read` | Ledger public keys by key ID. |
+| `GET /audit/checkpoint`, `POST /audit/checkpoint` | `audit.read` / `audit.checkpoint` | Latest signed checkpoint / publish one now. |
+| `GET /audit/export` | `audit.export` | NDJSON export for `acp-audit-verify`. |
+| `GET /audit/{seq}/payload` | `audit.read_payload` | Decrypt the full evidence for an entry (the read is itself audited). |
+| `DELETE /audit/{seq}/payload?reason=` | `audit.erase` | Erase evidence; the chain still verifies. Blocked under legal hold. |
+| `PUT /audit/legal-hold?engaged=&reason=` | `audit.legal_hold` | Suspend erasure and retention for the tenant. |
+| `GET /admin/posture` | `platform.posture` | Outstanding insecure-configuration findings. |
 
 ## 9. Events (selective event sourcing)
 
@@ -285,20 +320,27 @@ transactional outbox relayed by `acp-worker`.
 
 ## 10. Configuration (env)
 
+The full list with defaults is `src/acp/core/config.py`; `.env.example` is a
+commented template; `docs/deployment/production.md` is the production
+procedure. The most important settings:
+
 | Var | Default | Purpose |
 |---|---|---|
-| `ACP_API_KEY` | `dev-key-change-me` | Bearer credential (**change in production**). |
-| `ACP_DATABASE_URL` | `sqlite:///./acp.db` | SQLAlchemy URL (Postgres recommended prod). |
-| `ACP_REDIS_URL` | — | Enables Redis Streams event bus. |
-| `ACP_OPA_URL` | — | OPA base URL; unset ⇒ `MinimalRuleEngine` (non-production). |
-| `ACP_LEDGER_SIGNING_KEY_b64` | ephemeral | Ed25519 seed for the audit ledger (set in production). |
-| `ACP_JWT_SECRET` | `dev-jwt-secret-change-me` | Delegation token HMAC secret. |
-| `ACP_APPROVAL_TTL_SECONDS` | `3600` | Approval expiry (timeout == deny). |
-| `ACP_PLANNER` | `deterministic` | `deterministic` \| `rule_based` (LLM planner is interface-only). |
-| `ACP_DEFAULT_MODEL_PROVIDER` | `mock` | `mock` \| `openai` \| `anthropic` (latter two are stubs). |
-| `ACP_BUDGET_ALERT_THRESHOLDS` | `0.8,0.95` | Spend-ratio alerts. |
-| `ACP_OTLP_ENDPOINT` | — | OTLP HTTP traces endpoint; unset ⇒ console exporter. |
-| `ACP_SECRET_BACKEND` | `env` | `env` (dev-only, loud warning) \| `vault` (stub). |
+| `ACP_ENVIRONMENT` | `development` | `production` refuses to start with insecure settings. |
+| `ACP_DATABASE_URL` / `DATABASE_URL` | `sqlite:///./acp.db` | SQLAlchemy URL. Postgres required in production. |
+| `ACP_API_KEY`, `ACP_BOOTSTRAP_KEY_ENABLED` | dev key, `true` | Bootstrap credential. |
+| `ACP_OIDC_ISSUER`, `_AUDIENCE`, `_JWKS_URL`, `_ROLE_MAP` | — | OIDC for human users. |
+| `ACP_OPA_URL` / `OPA_URL` | — | OPA base URL; unset ⇒ built-in evaluator (not production). |
+| `ACP_LEDGER_SIGNING_KEY_B64` | ephemeral | Ed25519 seed for the audit ledger. |
+| `ACP_LEDGER_VERIFY_KEYS_B64` | — | Retired ledger public keys. |
+| `ACP_DELEGATION_SIGNING_KEY_B64` | ephemeral | Ed25519 seed for delegation tokens. |
+| `ACP_DATA_ENCRYPTION_KEY_B64` | ephemeral | Master key for the encrypted evidence store. |
+| `ACP_AUDIT_CHECKPOINT_DIR`, `_WEBHOOK_URL` | — | External checkpoint sinks. |
+| `ACP_SECRET_BROKER` | `env` | `env` (dev) \| `vault` \| `none`. |
+| `ACP_APPROVALS_REQUIRED_BY_RISK` | — | e.g. `critical:2`. |
+| `ACP_APPROVAL_TTL_SECONDS` | `900` | Approval expiry (timeout == deny). |
+| `ACP_REDIS_URL` / `REDIS_URL` | — | Redis Streams event bus. |
+| `ACP_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP traces endpoint. |
 
 ## 11. Data model (core tables)
 
@@ -307,8 +349,8 @@ transactional outbox relayed by `acp-worker`.
 `schema`, `auth`) · `tasks` (`status`, `plan`, `risk_assessment`,
 `cost_estimate/incurred`, `budget_limit`) · `task_steps` (checkpointed durable
 steps) · `approvals` (state machine + risk/policy evidence) · `audit_entries`
-(hash chain) · `events` + `outbox` (selective event sourcing) · `delegations`
-(revocable JWT JTIs) · `budgets`, `cost_ledger` · `policy_bundles` (versioned,
+(hash chain) · `audit_chain_heads`, `audit_checkpoints`, `audit_payloads`, `tenant_data_keys` · `api_keys` · `system_flags` · `events` + `outbox` (selective event sourcing) · `delegations`
+(issued EdDSA JWT JTIs; unknown or revoked ⇒ deny) · `budgets`, `cost_ledger` · `policy_bundles` (versioned,
 hash-pinned) · `memory_entries` (provenance + quarantine) · `knowledge_docs` ·
 `evaluations`, `learning_proposals` (propose-only).
 
@@ -320,7 +362,10 @@ Every table carries `tenant_id`; every query is tenant-scoped.
 python -m venv /tmp/venv-acp-backend && /tmp/venv-acp-backend/bin/pip install -e ".[test]"
 ACP_DATABASE_URL="sqlite:////tmp/acp.db" /tmp/venv-acp-backend/bin/uvicorn acp.api:app --port 8000
 
-H=(-H "Authorization: Bearer dev-key-change-me" -H "X-Tenant-ID: tenant-a")
+# Bootstrap key -> mint a per-principal key for tenant-a, then use that.
+BOOT=(-H "Authorization: Bearer dev-key-change-me" -H "X-Tenant-ID: tenant-a" -H 'Content-Type: application/json')
+KEY=$(curl -s "${BOOT[@]}" -X POST localhost:8000/api/v1/api-keys -d '{"principal":"alice","role":"tenant_admin"}' | python -c 'import sys,json; print(json.load(sys.stdin)["api_key"])')
+H=(-H "Authorization: Bearer $KEY")
 curl "${H[@]}" -X POST localhost:8000/api/v1/tools -d '{"name":"mock_get_quote","risk_class":"low","cost_per_call":0.01}' -H 'Content-Type: application/json'
 # … register tools, register agent, POST /tasks {"goal":"book a shipment from NYC to Boston"},
 # POST /tasks/{id}/execute, GET /audit/verify

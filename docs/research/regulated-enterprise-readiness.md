@@ -5,6 +5,9 @@ assessed against what banks, insurers, healthcare, life-sciences and
 public-sector buyers must evidence before an agent control plane can govern
 production workloads.*
 
+> **Update:** the findings below describe v0.1. Section 9 records what v0.2.0
+> changed, what is still open, and what could not be verified.
+
 ## 1. Bottom line
 
 The architecture is the right shape for regulated use: decisions are separated
@@ -399,3 +402,79 @@ reviewed by counsel for each target jurisdiction.
 Not covered: performance and load behaviour, a line-by-line review of
 `orchestrator/service.py` beyond the authorization path, and the dashboard's
 front-end security.
+
+## 9. Implementation status (v0.2.0)
+
+Sections 1-8 describe the code as audited (v0.1). This section records what
+was changed afterwards. "Done" means implemented and covered by a test that
+runs in this repository; anything weaker is stated.
+
+### 9.1 Findings
+
+| # | Status | How |
+|---|---|---|
+| C1 | Done | Role comes from the API key record or OIDC token; `X-Role` ignored. |
+| C2 | Done | Tenant comes from the credential; Postgres RLS shipped as a migration and tested under a non-owner role. |
+| C3 | Done | `require(permission)` on every route; a test fails if a route lacks it. |
+| C4 | Done | Approver is the caller; no self-approval; N-of-M; approval bound to an action hash. |
+| C5 | Done | EdDSA delegation tokens from a configured key; JWKS published. |
+| C6 | Done | Subject is the authenticated caller, actor is the agent; issuance and revocation are in the database; unknown tokens are denied. |
+| C7 | Done, with a limit | Constant-time comparison; production refuses the default key; failed-auth throttle is per process, not shared across replicas. |
+| A1 | Done | Gapless sequence, signed chain head, external signed checkpoints. |
+| A2 | Done | Append-only triggers (also bind the table owner) and revoked grants for the application role. |
+| A3 | Partly | Key ID per entry, key ring and rotation; production requires a configured key. The service still holds the key: no KMS/HSM adapter. External checkpoints are what limit a re-signing attack. |
+| A4 | Done | Encrypted per-tenant evidence store; redacted copy and digest in the chain. |
+| A5 | Done for the built-in engine; OPA path untested here | Digest of loaded Rego modules / of the evaluator source. See 9.3. |
+| A6 | Done | Chain head row locked on append; 160 concurrent appends tested on Postgres. |
+| A7 | Partly | Authorization is recorded and committed before a tool's side effect. On the security-violation path a failed audit write is still only logged (at error level); the request is denied either way. |
+| A8 | Partly | More patterns (JWT, cloud keys, PEM, SSN, Luhn-checked PAN, IBAN), `x-sensitive` schema annotation, event payloads redacted. Pattern redaction remains best effort for free-text PII. |
+| A9 | Not done | No RFC 3161 time-stamping. |
+| D1 | Done | Both prefixed and conventional names are read. |
+| D2 | Done | Manifests configure Postgres; CI runs a Postgres job. |
+| D3 | Done, image build unverified here | Paths corrected; no container runtime was available to build the image in the authoring environment. CI builds it. |
+| D4 | Done | Explicit Alembic migrations, tested up/down/up; no `create_all` in production. |
+| D5 | Done | Worker runs queued tasks and reclaims stale ones by lease. Inline execution remains the default API mode. |
+| D6 | Mostly | OPA bearer token support, OPA as a localhost sidecar, NetworkPolicies, pinned image tag, PDB, backup CronJob. No mTLS between components; bundled Postgres is still single-replica (use a managed one). |
+
+### 9.2 Documented-but-absent controls (3.4) and medium gaps (3.5)
+
+| Item | Status |
+|---|---|
+| Signature-verified agent and tool definitions | Done (registry seals verified before each invocation). Policy bundles are digest-pinned, not signed. |
+| Pinned dependencies | Done (`requirements.lock` with hashes). |
+| Blocking dependency audit | Done. |
+| RLS | Done. |
+| Credential brokering | Done for Vault KV v2 static secrets (tested against a fake Vault HTTP API, not a real server). No dynamic secrets. |
+| Tool argument schema validation | Done. |
+| Atomic budget enforcement | Done (row locks; tested under concurrency on Postgres). |
+| Model governance | Partly: each model call is audited with provider and model; agents carry governance metadata and need second-person validation. No model inventory, evaluation gates or drift monitoring. |
+| Data governance | Partly: encrypted evidence, erasure, retention job, legal hold. No field classification or residency controls. |
+| Operational resilience | Partly: backup CronJob, PDB, restore-then-verify procedure. No load, chaos or restore tests. |
+| Kill switches | Done (agent, tenant, global; database-backed). |
+| Supply chain | Mostly: SBOM, SAST, image scan, signed images with provenance. Actions are still pinned by tag, and the release workflow has never run. |
+| Dashboard | Unchanged apart from using a per-principal key; no user login. |
+| Admin actions audited | Done. |
+
+### 9.3 Verification limits
+
+- OPA: the adapter fix, the Rego unit tests and the OPA integration test were
+  written but **not executed** in the authoring environment (no OPA binary
+  could be run there). CI installs OPA and runs them; treat the OPA path as
+  unverified until that job is green.
+- The container image, the Kubernetes manifests (YAML-parsed only) and both
+  GitHub workflows have not been run.
+- Everything else listed as done is covered by the SQLite suite and, where it
+  depends on Postgres, by `tests/integration/test_postgres.py` run against
+  PostgreSQL 16.
+
+### 9.4 Recommendations from section 5 not implemented
+
+KMS/HSM signing; trusted time; signed policy bundles, shadow evaluation and
+regime policy packs; approval delegation, escalation and metrics; dynamic
+secrets; per-tool egress allowlists and output inspection; MCP integration;
+model inventory, evaluation gates and drift monitoring; field classification,
+mTLS, FIPS build and region pinning; SAML and SCIM; Helm chart and air-gapped
+install; fault-injection tests; and everything in 5.9 that requires a third
+party (penetration test, SOC 2, ISO, validation kit). A control mapping and
+shared-responsibility matrix were written
+(`docs/compliance/control-mapping.md`); they are unaudited.
