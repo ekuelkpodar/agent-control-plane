@@ -62,3 +62,4 @@ ignore = ["E501", "B008"]
 acp-api = "acp.api.app:main"
 acp-worker = "acp.worker:main"
 acp-audit-verify = "acp.cli.audit_verify:main"
+acp-admin = "acp.cli.admin:main"

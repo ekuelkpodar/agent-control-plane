@@ -184,8 +184,8 @@ def test_concurrent_appends_do_not_fork_the_chain(pg):
         bind_tenant(s, "t1")
         seqs = s.query(AuditEntry.tenant_seq).order_by(AuditEntry.seq).all()
         assert [x[0] for x in seqs] == list(range(1, 161))
-        assert ledger.verify(s, "t1") == {"ok": True, "checked": 160, "first_break": None,
-                                          "checkpoints_checked": 0}
+        result = ledger.verify(s, "t1")
+        assert (result["ok"], result["checked"], result["first_break"]) == (True, 160, None)
     engine.dispose()
 
 
@@ -209,3 +209,78 @@ def test_budget_holds_under_concurrent_spend(api):
     spent = client.get(f"/api/v1/cost/summary?scope=agent&scope_id={agent['id']}", headers=h).json()
     assert spent["total"] <= 0.5 + 1e-9, (spent, codes)
     assert codes.count(200) == 4 and codes.count(403) == 8, codes  # 4 x 0.102 fits in 0.50
+
+
+def test_enterprise_controls_work_under_rls_as_app_role(api):
+    """Model inventory, SCIM, approval delegation, residency and the shared
+    login throttle on the migrated Postgres schema, as the constrained role."""
+    client, app, H = api
+    boot = {"Authorization": f"Bearer {API_KEY}", "X-Tenant-ID": "tenant-a"}
+
+    # model inventory: registered by one principal, approved by another
+    m = client.post("/api/v1/models", headers=H(principal="alice"),
+                    json={"provider": "mock", "name": "mock-llm-1", "region": "eu-west-1"})
+    assert m.status_code == 201, m.text
+    assert client.post(f"/api/v1/models/{m.json()['id']}/approve", headers=H(principal="alice"),
+                       json={}).status_code == 403
+    assert client.post(f"/api/v1/models/{m.json()['id']}/approve", headers=H(principal="bob"),
+                       json={}).status_code == 200
+    assert client.get("/api/v1/models", headers=H("tenant-b")).json()["items"] == []
+
+    # SCIM: tenant-scoped below the application
+    p = H(role="identity_provisioner")
+    u = client.post("/scim/v2/Users", headers=p, json={"userName": "carol"})
+    assert u.status_code == 201, u.text
+    assert client.get(f"/scim/v2/Users/{u.json()['id']}",
+                      headers=H("tenant-b", role="identity_provisioner")).status_code == 404
+    engine = create_engine(_app_url())
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM scim_users")).scalar() == 0
+        assert conn.execute(text("SELECT count(*) FROM model_inventory")).scalar() == 0
+
+    # approval delegation
+    d = client.post("/api/v1/approvals/delegations", headers=H(role="approver"),
+                    json={"delegate": "dave", "expires_in_hours": 4, "reason": "leave"})
+    assert d.status_code == 201, d.text
+
+    # shared failed-login throttle writes to the database
+    for _ in range(3):
+        assert client.get("/api/v1/agents",
+                          headers={"Authorization": "Bearer acp_nope_nope"}).status_code == 401
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT coalesce(sum(count), 0) FROM auth_failures")).scalar() >= 3
+    engine.dispose()
+
+    # residency: pinned elsewhere, this deployment refuses the tenant
+    assert client.put("/api/v1/tenant/region", headers=boot,
+                      json={"region": "us-east-1"}).status_code == 200
+    assert client.get("/api/v1/models", headers=H(principal="alice")).status_code == 421
+    assert client.get("/api/v1/models", headers=H("tenant-b")).status_code == 200
+    assert client.get("/api/v1/audit/verify", headers=boot).json()["ok"] is True
+
+
+def test_upgrade_from_01_into_migrated_postgres(pg, tmp_path):
+    import base64
+    import sqlite3
+
+    from acp.cli import admin
+    from acp.core.config import Settings
+
+    old = tmp_path / "old.db"
+    con = sqlite3.connect(old)
+    con.executescript((ROOT / "tests/fixtures/acp-0.1.sql").read_text())
+    con.commit()
+    con.close()
+    cfg = Settings(database_url=OWNER_URL, api_key=API_KEY, auto_migrate=False,
+                   ledger_signing_key_b64=base64.b64encode(b"n" * 32).decode(),
+                   data_encryption_key_b64=base64.b64encode(b"d" * 32).decode())
+    out = admin.upgrade_from_01(source_url=f"sqlite:///{old}", archive_dir=str(tmp_path / "a"),
+                                settings=cfg,
+                                legacy_seed_b64=base64.b64encode(bytes(range(32))).decode())
+    assert out["copied"]["tasks"] == 4 and len(out["tenants"]) == 3
+    from acp.core.container import build_container
+
+    container = build_container(cfg, component="worker")
+    with container.session() as s:
+        for tenant in out["tenants"]:
+            assert container.audit_ledger.verify(s, tenant)["ok"] is True

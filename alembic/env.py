@@ -7,11 +7,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from alembic import context
 from sqlalchemy import create_engine
 
 from acp.core.config import settings
 from acp.db.models import Base
+from alembic import context
 
 config = context.config
 target_metadata = Base.metadata
