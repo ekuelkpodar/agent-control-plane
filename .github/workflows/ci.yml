@@ -97,12 +97,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t agent-control-plane:ci .
-      - uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: agent-control-plane:ci
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
+      # Known critical or high vulnerabilities with a fix available fail the build.
+      - name: Scan the image
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:latest image --quiet \
+            --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 agent-control-plane:ci
       # The manifests must render, with the Rego the tests ran against.
       - run: kubectl kustomize --load-restrictor=LoadRestrictionsNone infrastructure/kubernetes > /dev/null
       # The air-gap bundle builds from the image just built and loads back.
