@@ -33,22 +33,24 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "agents.*", "tasks.*", "tools.*", "approvals.*", "budgets.*", "policies.*",
         "audit.*", "evaluations.*", "memory.*", "knowledge.*", "apikeys.*",
         "killswitch.tenant", "killswitch.agent", "killswitch.read", "ops.read",
+        "models.*",
     },
     "agent_operator": {
         "agents.read", "agents.create", "agents.update", "agents.activate", "agents.deprecate",
         "tasks.*", "tools.read", "tools.invoke", "approvals.read", "approvals.act", "memory.*",
         "evaluations.*", "budgets.read", "policies.read", "killswitch.agent",
-        "killswitch.read", "ops.read",
+        "killswitch.read", "ops.read", "models.read", "models.register",
     },
     # approvals.act = may call the decision endpoints; authority to decide is
     # approvals.decide or an active delegation from someone who holds it.
     "approver": {"approvals.read", "approvals.decide", "approvals.act", "approvals.delegate",
                  "tasks.read", "agents.read",
-                 "tools.read", "audit.read", "ops.read"},
+                 "tools.read", "audit.read", "ops.read", "models.read"},
     "auditor": {"audit.read", "audit.read_payload", "audit.export", "tasks.read",
                 "agents.read", "tools.read", "approvals.read", "evaluations.read",
-                "budgets.read", "policies.read", "apikeys.read", "killswitch.read", "ops.read"},
-    "viewer": {"agents.read", "tasks.read", "tools.read", "ops.read"},
+                "budgets.read", "policies.read", "apikeys.read", "killswitch.read", "ops.read",
+                "models.read"},
+    "viewer": {"agents.read", "tasks.read", "tools.read", "ops.read", "models.read"},
 }
 
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}

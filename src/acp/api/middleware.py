@@ -28,12 +28,46 @@ class CorrelationMiddleware(BaseHTTPMiddleware):
         return response
 
 
+class ResidencyGate:
+    """Refuses tenants pinned to a region other than this deployment's, before
+    anything of theirs is read or written here. Regions are cached briefly."""
+
+    def __init__(self, region: str, session_factory, ttl: float = 30.0):
+        self._region = region or ""
+        self._session_factory = session_factory
+        self._ttl = ttl
+        self._cache: dict[str, tuple[float, str]] = {}
+
+    def refusal(self, tenant_id: str) -> str | None:
+        import time
+
+        from acp.db import bind_tenant
+        from acp.db.models import Tenant
+
+        hit = self._cache.get(tenant_id)
+        if hit is None or time.time() - hit[0] > self._ttl:
+            with self._session_factory() as session:
+                bind_tenant(session, tenant_id)
+                row = session.get(Tenant, tenant_id)
+                hit = (time.time(), (row.region if row else "") or "")
+            self._cache[tenant_id] = hit
+        pinned = hit[1]
+        if pinned and pinned != self._region:
+            return (f"data residency: tenant is pinned to region {pinned!r}; this deployment "
+                    f"serves {self._region or 'no declared region'!r}")
+        return None
+
+    def forget(self, tenant_id: str) -> None:
+        self._cache.pop(tenant_id, None)
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, authenticator: Authenticator, max_failures_per_minute: int = 20,
-                 throttle=None):
+                 throttle=None, residency: ResidencyGate | None = None):
         super().__init__(app)
         self._auth = authenticator
         self._throttle = throttle or FailureThrottle(max_failures_per_minute)
+        self._residency = residency
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
@@ -50,6 +84,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
             if exc.status == 401:
                 self._throttle.record(client)
             return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+        if self._residency is not None and ctx.auth_method != "bootstrap":
+            # The bootstrap credential stays able to administer (e.g. unpin) a tenant.
+            refusal = self._residency.refusal(ctx.tenant_id)
+            if refusal:
+                return JSONResponse({"detail": refusal}, status_code=421)
+        request.state.residency = self._residency
         token = tenant_ctx.set(ctx)
         request.state.tenant = ctx
         try:

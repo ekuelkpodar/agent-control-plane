@@ -40,7 +40,7 @@ from acp.db.models import Approval as ApprovalRow
 from acp.db.models import Delegation, Task, TaskStep, Tool
 from acp.events import record_event
 from acp.governance import approvals as approval_svc
-from acp.governance import killswitch
+from acp.governance import killswitch, model_inventory
 from acp.governance.permissions import check_abac
 from acp.models import build_provider
 from acp.observability import correlation_ctx
@@ -449,6 +449,13 @@ def authorize_tool_call(
             != approval_svc.action_hash(tool_action(tool_id, agent_id, args))):
         plan_approval = None
 
+    # 3b''. data residency: a pinned tenant's data may not leave its region.
+    try:
+        model_inventory.check_tool_region(session, tenant_id, tool)
+    except PolicyDenied as exc:
+        _deny("PermissionDenied", exc.reason, [exc.reason])
+        raise
+
     # 3c. ABAC (clearance, risk ceiling, delegation scope) — before anyone is
     # asked to approve a call that could never be allowed.
     ok, abac_reasons = check_abac(
@@ -776,6 +783,18 @@ def execute_task(session: Session, container, *, tenant_id: str, task_id: str,
                   payload={"score": route_info["score"], "breakdown": route_info["breakdown"]})
             session.flush()
 
+        # ---- 3c. The agent's model: inventory approval and data residency ----
+        chosen_model = chosen.get("model_config") or {}
+        try:
+            model_inventory.check_model(
+                session, container.settings, tenant_id,
+                chosen_model.get("provider", container.settings.default_model_provider),
+                chosen_model.get("model", container.settings.default_model))
+        except PolicyDenied as exc:
+            _deny_task(session, container, task, actor, exc.reason)
+            session.flush()
+            return task
+
         # ---- 4. Plan admission (policy on the plan) ----
         # ---- 5. Risk engine ----
         with tracer.start_as_current_span("acp.stage.plan_admission"):
@@ -918,9 +937,9 @@ def _run_workflow(session: Session, container, task: Task, principal: str,
             session, tenant_id=tenant_id, task_id=task.id, steps=plan["steps"])
 
         model_cfg = agent.get("model_config") or {}
-        provider = build_provider(
-            model_cfg.get("provider", container.settings.default_model_provider),
-            model_cfg.get("model", container.settings.default_model))
+        model_provider = model_cfg.get("provider", container.settings.default_model_provider)
+        model_name = model_cfg.get("model", container.settings.default_model)
+        provider = build_provider(model_provider, model_name)
 
         def _executor(step_row: TaskStep) -> dict[str, Any]:
             if step_row.tool_id:
@@ -932,13 +951,23 @@ def _run_workflow(session: Session, container, task: Task, principal: str,
                 return out["result"]
             # Reasoning step (no tool): model call, metered.
             prompt = f"goal: {task.goal}\nstep: {step_row.name}\nargs: {step_row.args}"
+            try:  # inventory approval and data residency, checked at call time
+                model_ref = model_inventory.check_model(
+                    session, container.settings, tenant_id, model_provider, model_name)
+            except PolicyDenied as exc:
+                _audit(container, session, tenant_id=tenant_id, task_id=task.id,
+                       event_type="PermissionDenied", actor=actor, action="model.generate",
+                       inputs={"provider": model_provider, "model": model_name,
+                               "reason": exc.reason}, result="denied")
+                session.commit()
+                raise
             text = provider.generate(prompt)
             _audit(container, session, tenant_id=tenant_id, task_id=task.id,
                    event_type="ModelInvoked", actor=actor, action="model.generate",
                    inputs={"step_id": step_row.step_id, "prompt": prompt, "output": text},
                    result="ok",
                    context={"agent_version": agent["version"], "model": provider.name,
-                            "model_config": model_cfg})
+                            "model_name": model_name, "model_config": model_cfg, **model_ref})
             record_cost(session, tenant_id=tenant_id, amount=0.002, task_id=task.id,
                         agent_id=agent["id"], model=provider.name,
                         detail={"kind": "reasoning", "step": step_row.step_id})

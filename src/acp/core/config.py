@@ -130,6 +130,19 @@ class Settings(BaseSettings):
     # Agents must carry governance.validation_status == "validated" (set by a
     # second person) before activation. Always enforced in production.
     require_agent_validation: bool = Field(default=False)
+    # Models must be approved in the inventory before agents may use them.
+    # Always enforced in production.
+    require_model_approval: bool = Field(default=False)
+    # Region this deployment runs in. Tenants pinned to another region are refused.
+    region: str = Field(default="")
+
+    # --- Behavioural drift monitoring (worker) ---
+    drift_check_interval_seconds: int = Field(default=3600)  # 0 = off
+    drift_window_hours: float = Field(default=24)
+    drift_baseline_days: float = Field(default=7)
+    drift_min_events: int = Field(default=30)
+    drift_jsd_threshold: float = Field(default=0.3)
+    drift_rate_threshold: float = Field(default=0.2)
 
     # --- Workflow ---
     step_max_retries: int = Field(default=3)

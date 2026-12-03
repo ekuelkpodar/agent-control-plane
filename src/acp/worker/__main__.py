@@ -131,6 +131,49 @@ def escalate_approvals(container: AppContainer) -> int:
     return done
 
 
+def detect_drift(container: AppContainer) -> int:
+    """Compare each active agent's recent behaviour with its baseline and put
+    a DriftDetected entry on the ledger (once per window) when it has shifted."""
+    from acp.db.models import Agent, AuditEntry
+    from acp.governance import drift
+
+    cfg = container.settings
+    found = 0
+    with container.session() as session:
+        agents = session.execute(select(Agent).where(Agent.status == "activated")).scalars().all()
+        for agent in agents:
+            bind_tenant(session, agent.tenant_id)
+            result = drift.assess(session, cfg, agent.tenant_id, agent.id,
+                                  window_hours=cfg.drift_window_hours,
+                                  baseline_days=cfg.drift_baseline_days)
+            if not result["drifted"]:
+                continue
+            since = utcnow() - timedelta(hours=cfg.drift_window_hours)
+            recent = session.execute(
+                select(AuditEntry.actor).where(
+                    AuditEntry.tenant_id == agent.tenant_id,
+                    AuditEntry.event_type == "DriftDetected",
+                    AuditEntry.timestamp >= since)).all()
+            if any((actor or {}).get("agent_id") == agent.id for (actor,) in recent):
+                continue
+            container.audit_ledger.append(
+                session, tenant_id=agent.tenant_id, event_type="DriftDetected",
+                actor={"type": "worker", "principal": "acp-worker", "agent_id": agent.id},
+                action="agent.drift",
+                inputs={"signals": result["signals"],
+                        "tool_use_divergence": result["tool_use_divergence"],
+                        "rate_deltas": result["rate_deltas"]},
+                result="drifted", context={"agent_version": agent.version})
+            from acp.events import record_event
+
+            record_event(session, container.event_bus, tenant_id=agent.tenant_id,
+                         event_type="DriftDetected", agent_id=agent.id,
+                         payload={"agent_id": agent.id, "signals": result["signals"]})
+            found += 1
+        session.commit()
+    return found
+
+
 def apply_retention(container: AppContainer) -> dict:
     cfg = container.settings
     out = {"payloads": 0, "events": 0}
@@ -168,6 +211,12 @@ def tick(container: AppContainer, state: dict) -> None:
         n = publish_checkpoints(container)
         if n:
             log.info("published %d audit checkpoints", n)
+    interval = container.settings.drift_check_interval_seconds
+    if interval > 0 and now - state.get("drift_at", 0) >= interval:
+        state["drift_at"] = now
+        n = detect_drift(container)
+        if n:
+            log.warning("behavioural drift detected for %d agent(s)", n)
     if now - state.get("retention_at", 0) >= 3600:
         state["retention_at"] = now
         apply_retention(container)

@@ -14,8 +14,18 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from acp import __version__
-from acp.api.middleware import AuthMiddleware, CorrelationMiddleware
-from acp.api.routers import admin, agents, approvals, audit, cost, evaluations, tasks, tools
+from acp.api.middleware import AuthMiddleware, CorrelationMiddleware, ResidencyGate
+from acp.api.routers import (
+    admin,
+    agents,
+    approvals,
+    audit,
+    cost,
+    evaluations,
+    models,
+    tasks,
+    tools,
+)
 from acp.core.config import Settings, settings
 from acp.core.container import build_container
 from acp.core.errors import (
@@ -51,7 +61,8 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.add_middleware(AuthMiddleware,
                        authenticator=Authenticator(cfg, container.session_factory),
                        max_failures_per_minute=cfg.auth_max_failures_per_minute,
-                       throttle=build_throttle(cfg, container.session_factory))
+                       throttle=build_throttle(cfg, container.session_factory),
+                       residency=ResidencyGate(cfg.region, container.session_factory))
 
     # ---- error mapping (fail-closed semantics preserved over HTTP) ----
     @app.exception_handler(NotFound)
@@ -106,6 +117,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.include_router(cost.router, prefix="/api/v1")
     app.include_router(evaluations.router, prefix="/api/v1")
     app.include_router(admin.router, prefix="/api/v1")
+    app.include_router(models.router, prefix="/api/v1")
 
     @app.get("/.well-known/jwks.json", include_in_schema=False)
     def _jwks():
