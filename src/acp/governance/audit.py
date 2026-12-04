@@ -149,7 +149,7 @@ def verify_chain(
             from acp.governance.timestamp import TimestampError
 
             try:
-                info = tsa.verify(token, checkpoint_message(cp))
+                info = tsa.verify(token, checkpoint_message(cp), cp.get("tsa_ocsp"))
             except TimestampError as exc:
                 return _break(checked, None, f"checkpoint time-stamp invalid: {exc}", t)
             timestamped += 1
@@ -340,6 +340,8 @@ class AuditLedger:
                 stamp = self.tsa.stamp(checkpoint_message(cp))
                 cp.update(tsa_token=stamp["token"], tsa_time=stamp["gen_time"],
                           tsa_url=self.tsa.url)
+                if stamp.get("ocsp"):
+                    cp["tsa_ocsp"] = stamp["ocsp"]
             except Exception as exc:
                 log.error("RFC 3161 time-stamp failed for tenant %s (checkpoint published "
                           "without trusted time): %s", tenant_id, exc)
@@ -361,7 +363,8 @@ class AuditLedger:
         session.add(AuditCheckpoint(
             id=new_id(), tenant_id=tenant_id, entry_count=cp["entry_count"],
             head_hash=cp["head_hash"], signature=cp["signature"], key_id=cp["key_id"],
-            sinks=sinks, tsa_token=cp.get("tsa_token"), tsa_url=cp.get("tsa_url")))
+            sinks=sinks, tsa_token=cp.get("tsa_token"), tsa_url=cp.get("tsa_url"),
+            tsa_ocsp=cp.get("tsa_ocsp")))
         session.flush()
         return {**cp, "sinks": sinks}
 
@@ -391,7 +394,7 @@ class AuditLedger:
                  for h in session.execute(hq).scalars()}
         checkpoints = [{"tenant_id": c.tenant_id, "entry_count": c.entry_count,
                         "head_hash": c.head_hash, "signature": c.signature, "key_id": c.key_id,
-                        "tsa_token": c.tsa_token}
+                        "tsa_token": c.tsa_token, "tsa_ocsp": c.tsa_ocsp}
                        for c in session.execute(cq).scalars()]
         if checkpoint_dir:
             for t in ([tenant_id] if tenant_id else list(heads)):

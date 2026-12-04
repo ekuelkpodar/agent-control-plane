@@ -178,6 +178,10 @@ def tls_options(cfg) -> dict:
         opts["ssl_ca_certs"] = cfg.tls_client_ca_file
         opts["ssl_cert_reqs"] = (ssl.CERT_REQUIRED if cfg.tls_require_client_cert
                                  else ssl.CERT_OPTIONAL)
+        # Hand the verified client certificate to the application (workload identity).
+        from acp.identity.workload import http_protocol
+
+        opts["http"] = http_protocol()
     return opts
 
 

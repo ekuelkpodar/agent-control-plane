@@ -267,6 +267,9 @@ class AuditCheckpoint(Base):
     # from an external time-stamping authority; None when no TSA is configured.
     tsa_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     tsa_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # OCSP response (base64 DER) for the TSA certificate, fetched when the
+    # token was made, so revocation status can be checked offline later.
+    tsa_ocsp: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = _ts()
 
 

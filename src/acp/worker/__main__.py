@@ -170,7 +170,8 @@ def detect_drift(container: AppContainer) -> int:
                 action="agent.drift",
                 inputs={"signals": result["signals"],
                         "tool_use_divergence": result["tool_use_divergence"],
-                        "rate_deltas": result["rate_deltas"]},
+                        "rate_deltas": result["rate_deltas"],
+                        "quality_deltas": result["quality_deltas"]},
                 result="drifted", context={"agent_version": agent.version})
             from acp.events import record_event
 

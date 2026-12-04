@@ -450,8 +450,14 @@ def build_vault_client(settings) -> VaultClient:
 
 
 def build_signer(settings, *, purpose: str, seed_b64: str | None, transit_key: str | None,
-                 vault: VaultClient | None = None) -> Signer:
+                 vault: VaultClient | None = None, kms=None, kms_key: str | None = None) -> Signer:
     backend = (settings.signer_backend or "local").lower()
+    if backend == "aws-kms":
+        from acp.core.aws_kms import AwsKmsSigner, build_kms_client
+
+        if not kms_key:
+            raise ValueError(f"{purpose}: ACP_SIGNER_BACKEND=aws-kms needs a KMS key id")
+        return AwsKmsSigner(kms or build_kms_client(settings), kms_key)
     if backend == "vault-transit":
         if not transit_key:
             raise ValueError(f"{purpose}: ACP_SIGNER_BACKEND=vault-transit needs a transit key name")
@@ -467,8 +473,14 @@ def build_signer(settings, *, purpose: str, seed_b64: str | None, transit_key: s
     return Ed25519Signer(seed_b64, purpose=purpose)
 
 
-def build_cipher(settings, vault: VaultClient | None = None) -> EnvelopeCipher:
+def build_cipher(settings, vault: VaultClient | None = None, kms=None) -> EnvelopeCipher:
     allow_legacy = not settings.fips_mode
+    if getattr(settings, "data_encryption_kms_key_id", None):
+        from acp.core.aws_kms import AwsKmsKeyWrapper, build_kms_client
+
+        wrapper = AwsKmsKeyWrapper(kms or build_kms_client(settings),
+                                   settings.data_encryption_kms_key_id)
+        return EnvelopeCipher(wrapper=wrapper, allow_legacy=allow_legacy)
     if settings.data_encryption_transit_key:
         wrapper = VaultTransitKeyWrapper(vault or build_vault_client(settings),
                                          settings.data_encryption_transit_key,

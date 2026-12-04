@@ -108,6 +108,7 @@ def upgrade() -> None:
                                          server_default='0'))
     op.add_column('audit_checkpoints', sa.Column('tsa_token', sa.Text(), nullable=True))
     op.add_column('audit_checkpoints', sa.Column('tsa_url', sa.String(length=512), nullable=True))
+    op.add_column('audit_checkpoints', sa.Column('tsa_ocsp', sa.Text(), nullable=True))
     op.add_column('policy_bundles', sa.Column('integrity_sig', sa.String(length=256),
                                               nullable=False, server_default=''))
     op.add_column('policy_bundles', sa.Column('mode', sa.String(length=16), nullable=False,
@@ -136,6 +137,7 @@ def downgrade() -> None:
     op.drop_index(op.f('ix_policy_bundles_mode'), table_name='policy_bundles')
     op.drop_column('policy_bundles', 'mode')
     op.drop_column('policy_bundles', 'integrity_sig')
+    op.drop_column('audit_checkpoints', 'tsa_ocsp')
     op.drop_column('audit_checkpoints', 'tsa_url')
     op.drop_column('audit_checkpoints', 'tsa_token')
     op.drop_column('approvals', 'escalation_level')

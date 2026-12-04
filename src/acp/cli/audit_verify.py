@@ -30,7 +30,7 @@ def _read_jsonl(path: str) -> list[dict]:
 
 def run(export_path: str, keys_path: str, checkpoint_paths: list[str],
         tsa_certs: str | None = None, require_timestamps: bool = False,
-        tsa_crl: str | None = None) -> dict:
+        tsa_crl: str | None = None, require_tsa_ocsp: bool = False) -> dict:
     with open(keys_path, encoding="utf-8") as fh:
         keys = json.load(fh)
     keyring = KeyRing(list((keys.get("keys") or keys).values()))
@@ -56,6 +56,7 @@ def run(export_path: str, keys_path: str, checkpoint_paths: list[str],
                 crl_data = fh.read()
         with open(tsa_certs, "rb") as fh:
             tsa = TimestampAuthority(None, fh.read(), crl_data=crl_data)
+        tsa.require_ocsp = require_tsa_ocsp
     out = verify_chain(entries, keyring, heads=heads or None, checkpoints=checkpoints,
                        tsa=tsa, require_timestamps=require_timestamps)
     out["head_checked"] = bool(heads)
@@ -70,13 +71,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--checkpoints", nargs="*", default=[])
     ap.add_argument("--tsa-certs", help="PEM bundle of trusted time-stamping certificates; "
                     "verifies the RFC 3161 token on each checkpoint")
+    ap.add_argument("--require-tsa-ocsp", action="store_true",
+                    help="fail a time-stamped checkpoint that carries no stored OCSP response "
+                         "for the time-stamping certificate")
     ap.add_argument("--tsa-crl", help="CRL(s) for the time-stamping certificate's issuer "
                     "(PEM or DER); a token signed by a revoked certificate fails")
     ap.add_argument("--require-timestamps", action="store_true",
                     help="fail if a checkpoint has no verifiable trusted time-stamp")
     args = ap.parse_args(argv)
     result = run(args.export, args.keys, args.checkpoints, args.tsa_certs,
-                 args.require_timestamps, args.tsa_crl)
+                 args.require_timestamps, args.tsa_crl, args.require_tsa_ocsp)
     print(json.dumps(result, indent=2))
     if result["ok"] and not result["head_checked"] and not result["checkpoints_checked"]:
         print("warning: no chain head or checkpoint supplied; truncation cannot be ruled out",

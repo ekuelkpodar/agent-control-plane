@@ -46,6 +46,16 @@ still not covered.
 - TLS and mutual TLS on the API listener; client certificates to OPA and Vault.
 - Helm chart; FIPS image (`Dockerfile.fips`) and `acp-admin fips-check`;
   air-gap bundle scripts; `scripts/smoke_test.py`.
+- Workload identity: SPIFFE X.509-SVID client certificates mapped to a tenant
+  and role (`ACP_SPIFFE_TRUST_DOMAIN`, `ACP_SPIFFE_ID_MAP`).
+- AWS KMS signer and data-key wrapper (`ACP_SIGNER_BACKEND=aws-kms`), with
+  static or web-identity credentials and no SDK dependency.
+- SAML single logout (IdP- and SP-initiated) and encrypted assertions.
+- SCIM filter grammar per RFC 7644 and the Bulk endpoint.
+- OCSP proofs for the timestamp authority's certificate, stored with each
+  checkpoint (`ACP_TSA_OCSP`, `acp-audit-verify --require-tsa-ocsp`).
+- Output-quality monitoring: `POST /api/v1/agents/{id}/quality`; a fall in
+  quality is a drift signal.
 - Migration `0003_enterprise_controls`.
 
 ### Fixed
@@ -67,8 +77,11 @@ Tests against real OPA (including the policy packs), PostgreSQL 16 and Vault
 (Transit, KV, database dynamic credentials); the image build and scan; a Helm
 install into a kind cluster followed by the smoke test, the qualification
 protocol and checks that the chart's network policies block what they should;
-the air-gap bundle round trip; the FIPS image build. Not run: the release
-workflow (needs a version tag).
+the air-gap bundle round trip; the FIPS image build; a rehearsal of the
+release build (SBOM and provenance attestations, signing and verification
+against a registry inside the job, with a throwaway key). Not run: the release
+workflow itself (needs a version tag), so keyless signing and the GitHub
+attestation are unexercised.
 
 ## [0.2.0] — Regulated-environment hardening
 

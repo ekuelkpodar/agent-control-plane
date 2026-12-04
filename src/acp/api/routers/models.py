@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from acp.agents import registry
 from acp.api.deps import get_container, get_session, require
-from acp.api.routers._common import audit_admin, http_error
+from acp.api.routers._common import actor_of, audit_admin, http_error
 from acp.core.container import AppContainer
 from acp.core.tenant import TenantContext
 from acp.db.models import ModelRecord
@@ -38,6 +38,15 @@ class ModelEvaluation(BaseModel):
     metrics: dict[str, float]
     # What was evaluated against and where the full report lives.
     dataset_digest: str = ""
+    evidence: str = ""
+
+
+class QualityScore(BaseModel):
+    metric: str = "quality"
+    score: float                      # 0..1, higher is better
+    source: str = ""                  # human_review, evaluator, regression_suite, ...
+    task_id: str | None = None
+    model_id: str = ""
     evidence: str = ""
 
 
@@ -148,6 +157,23 @@ def agent_drift(agent_id: str, window_hours: float = 24, baseline_days: float = 
         raise http_error(exc) from exc
     return drift.assess(session, container.settings, tenant.tenant_id, agent_id,
                         window_hours=window_hours, baseline_days=baseline_days)
+
+
+@router.post("/agents/{agent_id}/quality", status_code=201)
+def record_quality(agent_id: str, body: QualityScore, session: Session = Depends(get_session),
+                   tenant: TenantContext = Depends(require("evaluations.record")),
+                   container: AppContainer = Depends(get_container)):
+    """Record a quality score for the agent's output. The drift monitor
+    compares recent scores with the agent's baseline."""
+    try:
+        registry.get_agent(session, tenant.tenant_id, agent_id)
+        return drift.record_quality(
+            container.audit_ledger, session, tenant_id=tenant.tenant_id, agent_id=agent_id,
+            actor=actor_of(tenant), **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise http_error(exc) from exc
 
 
 @router.get("/tenant/region")

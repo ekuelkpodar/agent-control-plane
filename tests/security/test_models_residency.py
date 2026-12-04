@@ -238,3 +238,45 @@ def test_evaluation_gate_configuration_errors_are_not_silent():
         mi.evaluation_gates(SimpleNamespace(model_evaluation_gates='{"low": {"x": {"atleast": 1}}}'),
                             "low")
     assert mi.evaluation_gates(SimpleNamespace(model_evaluation_gates=""), "critical") == {}
+
+
+def test_falling_output_quality_is_a_drift_signal(app_client, H, monkeypatch):
+    from acp.worker.__main__ import detect_drift
+
+    client, app = app_client
+    container = app.state.container
+    h = H()
+    tool = mk_tool(client, h, "mock_get_quote")
+    agent = mk_agent(client, h, "a1", [tool["id"]])
+    url = f"/api/v1/agents/{agent['id']}/quality"
+    now = utcnow()
+
+    def score(value, when):
+        monkeypatch.setattr("acp.governance.audit.utcnow", lambda: when)
+        r = client.post(url, headers=h, json={"metric": "groundedness", "score": value,
+                                              "source": "evaluator"})
+        assert r.status_code == 201, r.text
+
+    for i in range(25):
+        score(0.9, now - timedelta(days=3, minutes=i))
+    for i in range(25):
+        score(0.6, now - timedelta(minutes=30 - i))
+    monkeypatch.undo()
+
+    res = client.get(f"/api/v1/agents/{agent['id']}/drift", headers=h).json()
+    assert res["drifted"] is True
+    assert res["quality_deltas"]["groundedness"] == pytest.approx(-0.3)
+    assert res["current"]["quality"]["groundedness"]["samples"] == 25
+    assert any("output quality (groundedness) fell from 0.90 to 0.60" in s for s in res["signals"])
+    assert detect_drift(container) == 1
+
+    # Too few scores, or an improvement, is not a signal.
+    few = SimpleNamespace(**{**container.settings.model_dump(), "drift_quality_min_samples": 100})
+    with container.session() as s:
+        assert drift.assess(s, few, "tenant-a", agent["id"])["drifted"] is False
+
+    for bad in ({"score": 1.5}, {"score": -0.1}, {"score": 0.5, "metric": ""}):
+        assert client.post(url, headers=h, json=bad).status_code == 400
+    assert client.post("/api/v1/agents/nope/quality", headers=h,
+                       json={"score": 0.5}).status_code == 404
+    assert client.post(url, headers=H(role="viewer"), json={"score": 0.5}).status_code == 403

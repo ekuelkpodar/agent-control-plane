@@ -98,6 +98,12 @@ class Settings(BaseSettings):
     delegation_transit_key: str | None = Field(default=None)
     # Wrap tenant data keys with a Vault Transit key instead of a local master key.
     data_encryption_transit_key: str | None = Field(default=None)
+    # aws-kms: asymmetric ECC_NIST_P256 keys sign; a symmetric key wraps data keys.
+    aws_kms_region: str = Field(default="")
+    aws_kms_endpoint: str = Field(default="")      # VPC or FIPS endpoint; default is public
+    ledger_kms_key_id: str | None = Field(default=None)        # key id, ARN or alias/...
+    delegation_kms_key_id: str | None = Field(default=None)
+    data_encryption_kms_key_id: str | None = Field(default=None)
     # Refuse to start unless OpenSSL runs a FIPS provider; no non-FIPS primitives.
     fips_mode: bool = Field(default=False)
 
@@ -150,6 +156,10 @@ class Settings(BaseSettings):
     drift_min_events: int = Field(default=30)
     drift_jsd_threshold: float = Field(default=0.3)
     drift_rate_threshold: float = Field(default=0.2)
+    # Output quality: mean score may fall this far (scores are 0..1) before it
+    # counts as drift, given at least this many scores in each period.
+    drift_quality_threshold: float = Field(default=0.1)
+    drift_quality_min_samples: int = Field(default=20)
 
     # --- Workflow ---
     step_max_retries: int = Field(default=3)
@@ -178,6 +188,10 @@ class Settings(BaseSettings):
     tsa_cert_file: str | None = Field(default=None)
     # Optional CRL(s) for the TSA certificate's issuer (PEM or DER); you keep it current.
     tsa_crl_file: str | None = Field(default=None)
+    # Fetch the TSA certificate's OCSP status with each token and keep it with
+    # the checkpoint. The responder comes from the certificate unless set here.
+    tsa_ocsp: bool = Field(default=False)
+    tsa_ocsp_url: str | None = Field(default=None)
     event_retention_days: int = Field(default=0)  # 0 = keep
     # If the ledger cannot be written on a denial path, the record is spooled
     # here and replayed into the ledger once it is writable again.
@@ -196,6 +210,11 @@ class Settings(BaseSettings):
     tls_require_client_cert: bool = Field(default=False)
     # True when a mesh or ingress terminates TLS in front of the API.
     tls_terminated_upstream: bool = Field(default=False)
+    # Workload identity: a client certificate that is an X.509-SVID in this
+    # trust domain authenticates as the mapped tenant and role. JSON map:
+    #   {"spiffe://corp.example/ns/agents/sa/planner": {"tenant": "t1", "role": "agent_operator"}}
+    spiffe_trust_domain: str = Field(default="")
+    spiffe_id_map: str = Field(default="")
 
     # --- SCIM 2.0 provisioning ---
     # When enforced, SSO (OIDC and SAML) users must be provisioned and active.
@@ -212,6 +231,14 @@ class Settings(BaseSettings):
     # False: only responses to a request this service issued are accepted.
     saml_allow_unsolicited: bool = Field(default=True)
     saml_request_ttl_seconds: int = Field(default=300)
+    # The service provider's own RSA key and certificate (PEM): decrypts
+    # encrypted assertions and signs logout messages. Optional.
+    saml_sp_key_file: str = Field(default="")
+    saml_sp_cert_file: str = Field(default="")
+    # Single logout: where the IdP sends LogoutRequests (default: the ACS URL
+    # with /acs replaced by /slo) and where this service sends its own.
+    saml_slo_url: str = Field(default="")
+    saml_idp_slo_url: str = Field(default="")
     saml_tenant_attribute: str = Field(default="tenant")
     saml_roles_attribute: str = Field(default="roles")
     saml_role_map: str = Field(default="")

@@ -17,9 +17,10 @@ accurate record of what exists. What remains, in order:
    first in scope; then SOC 2 / ISO 27001 for any hosted offering.
 2. Auditor review of the control mapping.
 3. A run on a FIPS-mode host and a full disconnected install.
-4. SP-initiated SAML, encrypted assertions, workload identity (SPIFFE).
-5. Output-quality evaluation gates and MCP integration.
-6. Fault-injection, load and restore tests.
+4. A run of the AWS KMS adapter against AWS, of SAML against a commercial
+   IdP, and of workload identity against SPIRE.
+5. A tagged release, to exercise keyless signing and attestation.
+6. Load and restore tests.
 
 ## Phase 0 — Research ✅ (done, 2026-09-14)
 

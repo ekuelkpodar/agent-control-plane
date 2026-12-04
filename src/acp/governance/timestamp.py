@@ -28,13 +28,15 @@ import base64
 import hashlib
 import logging
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.x509 import ocsp
 
 log = logging.getLogger(__name__)
 
@@ -236,7 +238,155 @@ def check_revocation(cert: x509.Certificate, gen_time: datetime,
         raise TimestampError("no CRL covers the time-stamp signer's issuer")
 
 
+OID_EKU_OCSP_SIGNING = "1.3.6.1.5.5.7.3.9"
+# How far a response's validity window may sit from the token's time. A
+# responder may hand out a response it produced earlier, and the response is
+# fetched just after the token is made.
+OCSP_SLACK = timedelta(days=1)
+OCSP_DEFAULT_LIFETIME = timedelta(days=7)
+
+
+def _issuer_of(cert: x509.Certificate, anchors: list[x509.Certificate]) -> x509.Certificate:
+    for a in anchors:
+        if a.subject != cert.issuer:
+            continue
+        try:
+            cert.verify_directly_issued_by(a)
+        except Exception as exc:  # wrong key, or an unsupported algorithm
+            log.debug("pinned certificate did not issue the TSA certificate: %s", exc)
+            continue
+        return a
+    raise TimestampError("the TSA certificate's issuer is not in the pinned bundle, so its "
+                         "revocation status cannot be checked")
+
+
+def ocsp_url(cert: x509.Certificate) -> str | None:
+    try:
+        aia = cert.extensions.get_extension_for_class(x509.AuthorityInformationAccess).value
+    except x509.ExtensionNotFound:
+        return None
+    for desc in aia:
+        if desc.access_method == x509.AuthorityInformationAccessOID.OCSP:
+            url = desc.access_location.value
+            if isinstance(url, str) and url.lower().startswith(("http://", "https://")):
+                return url
+    return None
+
+
+def build_ocsp_request(cert: x509.Certificate, issuer: x509.Certificate) -> bytes:
+    # SHA-1 here only names the certificate (RFC 6960 CertID); it is the one
+    # identifier every responder accepts and carries no security weight.
+    builder = ocsp.OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())  # nosec B303
+    return builder.build().public_bytes(Encoding.DER)
+
+
+def _key_bytes(cert: x509.Certificate) -> bytes:
+    key = cert.public_key()
+    if isinstance(key, rsa.RSAPublicKey):
+        return key.public_bytes(Encoding.DER, PublicFormat.PKCS1)
+    if isinstance(key, ec.EllipticCurvePublicKey):
+        return key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    return key.public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def _signed_by(signer: x509.Certificate, signature: bytes, data: bytes, algorithm) -> bool:
+    key = signer.public_key()
+    try:
+        if isinstance(key, rsa.RSAPublicKey):
+            key.verify(signature, data, padding.PKCS1v15(), algorithm)
+        elif isinstance(key, ec.EllipticCurvePublicKey):
+            key.verify(signature, data, ec.ECDSA(algorithm))
+        elif isinstance(key, ed25519.Ed25519PublicKey):
+            key.verify(signature, data)
+        else:
+            return False
+    except InvalidSignature:
+        return False
+    return True
+
+
+def check_ocsp(cert: x509.Certificate, gen_time: datetime, anchors: list[x509.Certificate],
+               response_der: bytes) -> dict[str, Any]:
+    """Check an OCSP response for the TSA certificate, offline.
+
+    The response must be signed by the certificate's issuer (a pinned
+    certificate) or by a responder that issuer delegated to, must be about
+    this certificate, and must be current around the token's time. ``good``
+    passes. ``revoked`` passes only if the revocation came after the token
+    and was not a key compromise, the same rule as for CRLs.
+    """
+    try:
+        resp = ocsp.load_der_ocsp_response(response_der)
+    except ValueError as exc:
+        raise TimestampError(f"OCSP response could not be parsed: {exc}") from exc
+    if resp.response_status != ocsp.OCSPResponseStatus.SUCCESSFUL:
+        raise TimestampError(f"OCSP responder answered {resp.response_status.name}")
+    issuer = _issuer_of(cert, anchors)
+    algorithm = resp.signature_hash_algorithm
+    if algorithm is None or isinstance(algorithm, hashes.SHA1 | hashes.MD5):
+        raise TimestampError("OCSP response is signed with an unacceptable hash")
+    signer = None
+    if _signed_by(issuer, resp.signature, resp.tbs_response_bytes, algorithm):
+        signer = issuer
+    else:
+        for delegate in resp.certificates:
+            try:
+                delegate.verify_directly_issued_by(issuer)
+                eku = delegate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+            except Exception as exc:
+                log.debug("certificate in the OCSP response is not a delegated responder: %s", exc)
+                continue
+            if OID_EKU_OCSP_SIGNING not in {u.dotted_string for u in eku}:
+                continue
+            if not delegate.not_valid_before_utc <= resp.produced_at_utc \
+                    <= delegate.not_valid_after_utc:
+                continue
+            if _signed_by(delegate, resp.signature, resp.tbs_response_bytes, algorithm):
+                signer = delegate
+                break
+    if signer is None:
+        raise TimestampError("OCSP response is not signed by the TSA certificate's issuer "
+                             "or a responder it delegated to")
+    single = next((r for r in resp.responses if r.serial_number == cert.serial_number), None)
+    if single is None:
+        raise TimestampError("OCSP response is not about the time-stamp signing certificate")
+    name_hash = hashes.Hash(single.hash_algorithm)
+    name_hash.update(issuer.subject.public_bytes())
+    key_hash = hashes.Hash(single.hash_algorithm)
+    key_hash.update(_key_bytes(issuer))
+    if single.issuer_name_hash != name_hash.finalize() \
+            or single.issuer_key_hash != key_hash.finalize():
+        raise TimestampError("OCSP response is about a certificate from a different issuer")
+    this_update = single.this_update_utc
+    next_update = single.next_update_utc or this_update + OCSP_DEFAULT_LIFETIME
+    if this_update > gen_time + OCSP_SLACK or next_update < gen_time - OCSP_SLACK:
+        raise TimestampError("OCSP response is not current for the token's time")
+    status = single.certificate_status
+    if status == ocsp.OCSPCertStatus.REVOKED:
+        compromised = single.revocation_reason in (x509.ReasonFlags.key_compromise,
+                                                   x509.ReasonFlags.ca_compromise)
+        if compromised or single.revocation_time_utc <= gen_time:
+            raise TimestampError(
+                "time-stamp signing certificate was revoked"
+                + (" (key compromise)" if compromised else " before the token was issued"))
+    elif status != ocsp.OCSPCertStatus.GOOD:
+        raise TimestampError("OCSP responder does not know the time-stamp signing certificate")
+    return {"status": status.name.lower(), "this_update": this_update.isoformat(),
+            "responder": signer.subject.rfc4514_string()}
+
+
 def verify_token(token_der: bytes, digest: bytes, anchors: list[x509.Certificate], *,
+                 nonce: int | None = None,
+                 crls: list[x509.CertificateRevocationList] | None = None,
+                 ocsp_response: bytes | None = None) -> dict[str, Any]:
+    info, cert = _verify_token(token_der, digest, anchors, nonce=nonce, crls=crls)
+    if ocsp_response:
+        info["ocsp"] = check_ocsp(cert, datetime.fromisoformat(info["gen_time"]), anchors,
+                                  ocsp_response)
+    return info
+
+
+def _verify_token(token_der: bytes, digest: bytes, anchors: list[x509.Certificate], *,
                  nonce: int | None = None,
                  crls: list[x509.CertificateRevocationList] | None = None) -> dict[str, Any]:
     """Verify a DER ``TimeStampResp`` over ``digest`` (SHA-256 of the stamped
@@ -346,15 +496,21 @@ def verify_token(token_der: bytes, digest: bytes, anchors: list[x509.Certificate
     if crls:
         check_revocation(cert, gen_time, anchors, crls)
     return {"gen_time": gen_time.isoformat(), "serial": str(serial), "policy": policy,
-            "tsa": cert.subject.rfc4514_string()}
+            "tsa": cert.subject.rfc4514_string()}, cert
 
 
 class TimestampAuthority:
     """Client for one TSA plus the pinned certificates that make it trusted."""
 
     def __init__(self, url: str | None, trusted_pem: bytes, *, client=None, timeout: float = 10.0,
-                 crl_data: bytes | None = None):
+                 crl_data: bytes | None = None, ocsp: bool = False,
+                 ocsp_responder_url: str | None = None):
         self.url = url
+        # With OCSP on, the signer's status is fetched when a token is made and
+        # kept beside it, so the proof still verifies offline years later.
+        self.ocsp = ocsp
+        self.ocsp_responder_url = ocsp_responder_url
+        self.require_ocsp = False   # verification refuses a token with no stored proof
         self.anchors = _load_trusted(trusted_pem)
         if not self.anchors:
             raise ValueError("TSA trust bundle contains no certificates")
@@ -375,7 +531,29 @@ class TimestampAuthority:
             with open(settings.tsa_crl_file, "rb") as fh:
                 crl_data = fh.read()
         with open(settings.tsa_cert_file, "rb") as fh:
-            return cls(settings.tsa_url, fh.read(), crl_data=crl_data)
+            return cls(settings.tsa_url, fh.read(), crl_data=crl_data,
+                       ocsp=bool(getattr(settings, "tsa_ocsp", False)),
+                       ocsp_responder_url=getattr(settings, "tsa_ocsp_url", None) or None)
+
+    def _fetch_ocsp(self, cert: x509.Certificate) -> bytes | None:
+        """The responder's answer, or None if it could not be reached."""
+        import httpx
+
+        url = self.ocsp_responder_url or ocsp_url(cert)
+        if not url:
+            raise TimestampError("OCSP is enabled but the TSA certificate names no responder; "
+                                 "set ACP_TSA_OCSP_URL")
+        request = build_ocsp_request(cert, _issuer_of(cert, self.anchors))
+        try:
+            resp = (self._client or httpx).post(
+                url, content=request, headers={"Content-Type": "application/ocsp-request"},
+                timeout=self._timeout)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            log.error("OCSP responder unreachable; time-stamp kept without a revocation "
+                      "proof: %s", exc)
+            return None
+        return resp.content
 
     def stamp(self, message: bytes) -> dict[str, Any]:
         """Obtain and verify a token over ``message``. Returns
@@ -391,9 +569,22 @@ class TimestampAuthority:
                            headers={"Content-Type": "application/timestamp-query"},
                            timeout=self._timeout)
         resp.raise_for_status()
-        info = verify_token(resp.content, digest, self.anchors, nonce=nonce, crls=self.crls)
-        return {"token": base64.b64encode(resp.content).decode(), **info}
+        info, cert = _verify_token(resp.content, digest, self.anchors, nonce=nonce,
+                                   crls=self.crls)
+        out = {"token": base64.b64encode(resp.content).decode(), **info}
+        if self.ocsp:
+            proof = self._fetch_ocsp(cert)
+            if proof is not None:
+                # A responder that says "revoked" or "unknown" voids the token.
+                out["ocsp_status"] = check_ocsp(cert, datetime.fromisoformat(info["gen_time"]),
+                                                self.anchors, proof)
+                out["ocsp"] = base64.b64encode(proof).decode()
+        return out
 
-    def verify(self, token_b64: str, message: bytes) -> dict[str, Any]:
+    def verify(self, token_b64: str, message: bytes,
+               ocsp_b64: str | None = None) -> dict[str, Any]:
+        if self.require_ocsp and not ocsp_b64:
+            raise TimestampError("no OCSP response was stored with this time-stamp")
         return verify_token(base64.b64decode(token_b64), hashlib.sha256(message).digest(),
-                            self.anchors, crls=self.crls)
+                            self.anchors, crls=self.crls,
+                            ocsp_response=base64.b64decode(ocsp_b64) if ocsp_b64 else None)

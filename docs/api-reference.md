@@ -329,10 +329,19 @@ Outside `/api/v1`:
 | `POST /sso/saml/acs` (form field `SAMLResponse`) | the signed assertion | Returns `{api_key, expires_at, principal, tenant_id, role}`. |
 | `GET /sso/saml/login?RelayState=` | none | SP-initiated sign-on: redirects to the IdP with an AuthnRequest. |
 | `GET /sso/saml/metadata` | none | Service-provider metadata. |
-| `/scim/v2/Users`, `/scim/v2/Groups`, `/scim/v2/ServiceProviderConfig` | API key with role `identity_provisioner` | SCIM 2.0 provisioning. |
+| `POST /sso/saml/slo` (form field `SAMLRequest`) | the signed LogoutRequest | IdP-initiated single logout: revokes the user's sessions, answers with a LogoutResponse. |
+| `POST /sso/saml/logout` | a SAML session credential | Ends the caller's SAML sessions; returns `idp_logout_url` when the IdP's logout address is configured. |
+| `/scim/v2/Users`, `/scim/v2/Groups`, `/scim/v2/ServiceProviderConfig` | API key with role `identity_provisioner` | SCIM 2.0 provisioning, with RFC 7644 filters. |
+| `POST /scim/v2/Bulk` | same | Up to 500 operations; `bulkId` references; `failOnErrors`. |
+| any `/api/v1` endpoint over mutual TLS, no `Authorization` header | a SPIFFE X.509-SVID mapped in `ACP_SPIFFE_ID_MAP` | Workload identity. |
+
+In `/api/v1`: `POST /agents/{id}/quality` `{metric, score, source, task_id,
+model_id, evidence}` (`evaluations.record`) records an output-quality score
+from 0 to 1; `GET /agents/{id}/drift` reports `quality_deltas` alongside the
+behavioural signals.
 
 Command line: `acp-audit-verify` (offline ledger verification, with
-`--tsa-certs`), `acp-admin upgrade-from-0.1 | verify-legacy-archive | reseal |
+`--tsa-certs`, `--tsa-crl`, `--require-tsa-ocsp`), `acp-admin upgrade-from-0.1 | verify-legacy-archive | reseal |
 fips-check`, `scripts/smoke_test.py`, `scripts/validation_kit.py`.
 
 Tool runtimes are chosen by metadata: `http` (an HTTP API), `mcp` (a tool on a

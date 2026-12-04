@@ -94,3 +94,72 @@ class Idp:
 def encode(root) -> str:
     data = root if isinstance(root, bytes) else etree.tostring(root)
     return base64.b64encode(data).decode()
+
+
+XENC = "http://www.w3.org/2001/04/xmlenc#"
+XENC11 = "http://www.w3.org/2009/xmlenc11#"
+
+
+def encrypt_assertion(root, sp_public_key, *, content="aes256-gcm", oaep="mgf1p",
+                      key_inside=True):
+    """Replace the response's Assertion with an EncryptedAssertion for the SP."""
+    import os
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    assertion = root.find("saml:Assertion", NS)
+    plaintext = etree.tostring(assertion)
+    if content.endswith("gcm"):
+        key = os.urandom(int(content[3:6]) // 8)
+        iv = os.urandom(12)
+        body = iv + AESGCM(key).encrypt(iv, plaintext, None)
+        content_alg = f"{XENC11}{content}"
+    else:  # CBC, to prove it is refused
+        from cryptography.hazmat.primitives import padding as sym_padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        key, iv = os.urandom(32), os.urandom(16)
+        padder = sym_padding.PKCS7(128).padder()
+        enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+        body = iv + enc.update(padder.update(plaintext) + padder.finalize()) + enc.finalize()
+        content_alg = f"{XENC}aes256-cbc"
+    if oaep == "mgf1p":
+        wrapped = sp_public_key.encrypt(key, padding.OAEP(
+            mgf=padding.MGF1(hashes.SHA1()), algorithm=hashes.SHA1(), label=None))
+        method = f'<xenc:EncryptionMethod Algorithm="{XENC}rsa-oaep-mgf1p"/>'
+    elif oaep == "sha256":
+        wrapped = sp_public_key.encrypt(key, padding.OAEP(
+            mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+        method = (f'<xenc:EncryptionMethod Algorithm="{XENC11}rsa-oaep">'
+                  f'<xenc11:MGF xmlns:xenc11="{XENC11}" Algorithm="{XENC11}mgf1sha256"/>'
+                  f'<ds:DigestMethod Algorithm="{XENC}sha256"/></xenc:EncryptionMethod>')
+    else:  # PKCS#1 v1.5, to prove it is refused
+        wrapped = sp_public_key.encrypt(key, padding.PKCS1v15())
+        method = f'<xenc:EncryptionMethod Algorithm="{XENC}rsa-1_5"/>'
+    enc_key = (f'<xenc:EncryptedKey>{method}<xenc:CipherData><xenc:CipherValue>'
+               f'{base64.b64encode(wrapped).decode()}</xenc:CipherValue></xenc:CipherData>'
+               '</xenc:EncryptedKey>')
+    inside = f"<ds:KeyInfo>{enc_key}</ds:KeyInfo>" if key_inside else ""
+    outside = "" if key_inside else enc_key
+    xml = (f'<saml:EncryptedAssertion xmlns:saml="{SAML}" xmlns:xenc="{XENC}" xmlns:ds="{DS}">'
+           f'<xenc:EncryptedData Type="{XENC}Element">'
+           f'<xenc:EncryptionMethod Algorithm="{content_alg}"/>{inside}'
+           f'<xenc:CipherData><xenc:CipherValue>{base64.b64encode(body).decode()}'
+           f'</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData>{outside}'
+           '</saml:EncryptedAssertion>')
+    root.replace(assertion, etree.fromstring(xml.encode()))
+    return root
+
+
+def logout_request(idp, *, name_id="alice@example.test", destination, issuer=IDP, now=None,
+                   sign=True, key=None):
+    now = now or utcnow()
+    xml = (f'<samlp:LogoutRequest xmlns:samlp="{SAMLP}" xmlns:saml="{SAML}" '
+           f'ID="_l{uuid.uuid4().hex}" Version="2.0" IssueInstant="{_fmt(now)}" '
+           f'Destination="{destination}" NotOnOrAfter="{_fmt(now + timedelta(minutes=5))}">'
+           f'<saml:Issuer>{issuer}</saml:Issuer><saml:NameID>{name_id}</saml:NameID>'
+           '</samlp:LogoutRequest>')
+    root = etree.fromstring(xml.encode())
+    if sign:
+        idp.sign(root, key)
+    return root
