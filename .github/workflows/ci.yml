@@ -119,6 +119,60 @@ jobs:
             echo "a tampered bundle was accepted" >&2; exit 1
           fi
 
+  # Rehearses release.yml without publishing: the same build with SBOM and
+  # provenance attestations, pushed to a registry inside the job, then signed
+  # and verified. Differences from a real release: a throwaway key instead of
+  # keyless signing, no transparency log, and no GitHub attestation.
+  release-rehearsal:
+    runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:2
+        ports: ["5000:5000"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: localhost:5000/agent-control-plane:rehearsal
+          sbom: true
+          provenance: mode=max
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.1
+      - name: Sign, verify, and check the attestations
+        env:
+          REF: localhost:5000/agent-control-plane@${{ steps.build.outputs.digest }}
+          COSIGN_PASSWORD: ""
+        run: |
+          cosign generate-key-pair
+          cosign sign --yes --key cosign.key --tlog-upload=false --allow-insecure-registry "$REF"
+          cosign verify --key cosign.pub --insecure-ignore-tlog=true --allow-insecure-registry "$REF" > /dev/null
+          # A different key must not verify.
+          mkdir other && ( cd other && cosign generate-key-pair )
+          if cosign verify --key other/cosign.pub --insecure-ignore-tlog=true --allow-insecure-registry "$REF" > /dev/null 2>&1; then
+            echo "signature verified with the wrong key" >&2; exit 1
+          fi
+          docker buildx imagetools inspect "$REF" --format '{{ json .SBOM }}' > sbom.json
+          docker buildx imagetools inspect "$REF" --format '{{ json .Provenance }}' > provenance.json
+          python3 - <<'PY'
+          import json
+          sbom, prov = json.load(open("sbom.json")), json.load(open("provenance.json"))
+          def spdx(doc):
+              if isinstance(doc, dict) and "SPDX" in doc:
+                  return doc["SPDX"]
+              return next((v["SPDX"] for v in doc.values() if isinstance(v, dict) and "SPDX" in v), None)
+          packages = (spdx(sbom) or {}).get("packages") or []
+          assert len(packages) > 20, f"SBOM lists {len(packages)} packages"
+          assert "SLSA" in json.dumps(prov) or "slsa" in json.dumps(prov), "no SLSA provenance"
+          print(f"SBOM packages: {len(packages)}; provenance present")
+          PY
+
   # Installs the Helm chart into a real cluster and exercises the running API.
   deploy:
     runs-on: ubuntu-latest
@@ -192,8 +246,40 @@ jobs:
           kubectl -n acp port-forward svc/acp-api 18000:8000 &
           sleep 5
           python3 scripts/smoke_test.py http://localhost:18000 ci-bootstrap-key-0123456789abcdef
+          # The qualification protocol (IQ/OQ). The cluster is a throwaway with a
+          # bootstrap key, so installation findings are reported, not fatal.
+          python3 scripts/validation_kit.py http://localhost:18000 \
+            ci-bootstrap-key-0123456789abcdef --iq-advisory --out validation-report
+          cat validation-report.md
           # The decisions above came from the OPA sidecar, not the built-in evaluator.
           kubectl -n acp logs deployment/acp-api -c opa --tail=200 | grep -c "Received request" || true
+      # The chart's NetworkPolicies, observed rather than assumed: the API is
+      # reachable from the ingress namespace only, and pods of the release can
+      # open connections only on the ports the chart lists.
+      - name: Network policies are enforced
+        run: |
+          kubectl create namespace ingress-nginx
+          kubectl -n acp run sink --image=busybox:1.36 --labels=app=sink --port=9999 \
+            -- httpd -f -p 9999
+          kubectl -n acp expose pod sink --port=9999
+          kubectl -n acp wait --for=condition=Ready pod/sink --timeout=120s
+          reach() {  # namespace host port
+            kubectl -n "$1" run "probe-$RANDOM" --rm -i --restart=Never --quiet \
+              --image=busybox:1.36 -- nc -z -w 5 "$2" "$3"
+          }
+          reach ingress-nginx acp-api.acp.svc 8000
+          reach default sink.acp.svc 9999        # the sink itself is reachable...
+          if reach default acp-api.acp.svc 8000; then
+            echo "the API is reachable from outside the ingress namespace" >&2; exit 1
+          fi
+          api=$(kubectl -n acp get pod -l app.kubernetes.io/component=api \
+            --field-selector=status.phase=Running -o name | head -1)
+          py='import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 5)'
+          kubectl -n acp exec "$api" -c api -- python -c "$py" postgres 5432
+          kubectl -n acp exec "$api" -c api -- python -c "$py" vault 8200
+          if kubectl -n acp exec "$api" -c api -- python -c "$py" sink 9999; then
+            echo "an API pod opened a connection on a port the chart does not allow" >&2; exit 1
+          fi
       - name: Diagnostics
         if: failure()
         run: |

@@ -26,6 +26,9 @@ POLICIES = pathlib.Path(__file__).resolve().parents[2] / "integrations/opa/polic
 def opa_url(tmp_path_factory):
     bundle = tmp_path_factory.mktemp("bundle")
     shutil.copy(POLICIES / "booking.rego", bundle / "booking.rego")
+    for pack in (POLICIES / "packs").glob("*.rego"):
+        if not pack.name.endswith("_test.rego"):
+            shutil.copy(pack, bundle / pack.name)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -100,6 +103,57 @@ def test_governed_flow_with_opa_as_decision_point(opa_url, tmp_path):
         r = invoke(echo, agent, {"x": 2})
         entry = client.get(f"/api/v1/audit/{r.json()['audit_seq']}", headers=admin).json()
         assert entry["policy"]["version_hash"] != v1
+
+
+def test_regulatory_packs_through_the_api(opa_url, tmp_path):
+    """A tenant switches packs on in its policy; another tenant is unaffected."""
+    from acp.api.app import create_app
+    from acp.core.config import Settings
+    from acp.db import reset_db_cache
+
+    reset_db_cache()
+    app = create_app(Settings(database_url=f"sqlite:///{tmp_path}/t.db", api_key=API_KEY,
+                              opa_url=opa_url))
+    with TestClient(app) as client:
+        def admin(tenant):
+            r = client.post("/api/v1/api-keys",
+                            headers={"Authorization": f"Bearer {API_KEY}", "X-Tenant-ID": tenant},
+                            json={"principal": "admin", "role": "tenant_admin"})
+            return {"Authorization": f"Bearer {r.json()['api_key']}"}
+
+        def setup(headers):
+            echo = mk_tool(client, headers, "mock_echo")
+            chd = mk_tool(client, headers, "mock_get_quote",
+                          metadata={"data_classes": ["cardholder_data"]})
+            return echo, chd, mk_agent(client, headers, "a", [echo["id"], chd["id"]])
+
+        def invoke(headers, tool, agent, args):
+            return client.post(f"/api/v1/tools/{tool['id']}/invoke", headers=headers,
+                               json={"agent_id": agent["id"], "args": args})
+
+        regulated, plain = admin("bank"), admin("shop")
+        echo, chd, agent = setup(regulated)
+        p_echo, p_chd, p_agent = setup(plain)
+        pan = {"note": "card 4111 1111 1111 1111"}
+
+        assert invoke(regulated, echo, agent, pan).status_code == 200  # no pack yet
+        r = client.put("/api/v1/policies", headers=regulated, json={"content": {"packs": ["pci"]}})
+        assert r.status_code == 200, r.text
+
+        r = invoke(regulated, echo, agent, pan)
+        assert r.status_code == 403 and "PCI DSS 3.4" in r.text
+        assert invoke(regulated, echo, agent, {"note": "order 12345"}).status_code == 200
+        r = invoke(regulated, chd, agent, {})
+        assert r.status_code == 403 and "pci_scope" in r.text
+        # the other tenant did not enable the pack
+        assert invoke(plain, p_echo, p_agent, pan).status_code == 200
+        assert invoke(plain, p_chd, p_agent, {}).status_code == 200
+
+        # a pack that is not loaded denies everything for that tenant
+        client.put("/api/v1/policies", headers=regulated,
+                   json={"content": {"packs": ["pci", "gdpr_typo"]}})
+        r = invoke(regulated, echo, agent, {"note": "order 12345"})
+        assert r.status_code == 403 and "not loaded" in r.text
 
 
 def test_opa_down_denies(tmp_path):

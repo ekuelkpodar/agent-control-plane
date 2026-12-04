@@ -6,9 +6,16 @@ An agent's recent behaviour is compared with its own baseline:
   distributions, 0 = identical, 1 = disjoint);
 * how often its calls are denied, need approval, or fail.
 
+* how good its output is, from quality scores recorded against it.
+
 A sustained change is a signal to re-validate the agent: a new model version,
-a changed prompt, different inputs, or misuse. This is monitoring of observed
-behaviour; it does not evaluate output quality.
+a changed prompt, different inputs, or misuse.
+
+Output quality is monitored, not measured, here: the control plane does not
+judge an agent's output. Scores come from whatever does (human review, an
+evaluator model, a regression suite, downstream outcomes) through
+``record_quality``; each is a number from 0 to 1 where higher is better. They
+are ledger entries, so the history cannot be quietly rewritten.
 """
 
 from __future__ import annotations
@@ -22,6 +29,7 @@ from sqlalchemy.orm import Session
 from acp.core.utils import utcnow
 from acp.db.models import AuditEntry
 
+QUALITY_EVENT = "OutputQualityScored"
 _COUNTED = {"ToolInvoked": "invoked", "ToolFailed": "failed", "PermissionDenied": "denied",
             "ApprovalRequested": "approval_requested", "ModelInvoked": "model_calls"}
 MAX_ENTRIES = 50_000
@@ -32,12 +40,19 @@ def profile(session: Session, tenant_id: str, agent_id: str, start: datetime,
     rows = session.execute(
         select(AuditEntry.event_type, AuditEntry.actor, AuditEntry.context).where(
             AuditEntry.tenant_id == tenant_id, AuditEntry.timestamp >= start,
-            AuditEntry.timestamp < end, AuditEntry.event_type.in_(list(_COUNTED)))
+            AuditEntry.timestamp < end,
+            AuditEntry.event_type.in_([*_COUNTED, QUALITY_EVENT]))
         .order_by(AuditEntry.seq.desc()).limit(MAX_ENTRIES)).all()
     counts = dict.fromkeys(_COUNTED.values(), 0)
     tools: dict[str, int] = {}
+    scores: dict[str, list[float]] = {}
     for event_type, actor, context in rows:
         if (actor or {}).get("agent_id") != agent_id:
+            continue
+        if event_type == QUALITY_EVENT:
+            score = (context or {}).get("score")
+            if isinstance(score, (int, float)):
+                scores.setdefault((context or {}).get("metric") or "quality", []).append(score)
             continue
         counts[_COUNTED[event_type]] += 1
         if event_type == "ToolInvoked":
@@ -47,6 +62,8 @@ def profile(session: Session, tenant_id: str, agent_id: str, start: datetime,
     rate = (lambda n: n / attempts) if attempts else (lambda n: 0.0)
     return {"start": start.isoformat(), "end": end.isoformat(), "attempts": attempts,
             "counts": counts, "tool_use": tools,
+            "quality": {m: {"samples": len(v), "mean": sum(v) / len(v)}
+                        for m, v in sorted(scores.items())},
             "denial_rate": rate(counts["denied"]), "failure_rate": rate(counts["failed"]),
             "approval_rate": rate(counts["approval_requested"])}
 
@@ -89,6 +106,37 @@ def assess(session: Session, settings, tenant_id: str, agent_id: str, *,
         for name, delta in deltas.items():
             if abs(delta) > settings.drift_rate_threshold:
                 signals.append(f"{name.replace('_', ' ')} changed by {delta:+.0%}")
-    return {"agent_id": agent_id, "sufficient_data": enough, "drifted": bool(signals),
+    # Quality has its own sample floor: scores are far rarer than tool calls.
+    quality_deltas: dict[str, float] = {}
+    floor = settings.drift_quality_min_samples
+    for metric, now_q in current["quality"].items():
+        before = baseline["quality"].get(metric)
+        if not before or now_q["samples"] < floor or before["samples"] < floor:
+            continue
+        quality_deltas[metric] = now_q["mean"] - before["mean"]
+        if quality_deltas[metric] < -settings.drift_quality_threshold:
+            signals.append(f"output quality ({metric}) fell from {before['mean']:.2f} "
+                           f"to {now_q['mean']:.2f}")
+    return {"agent_id": agent_id, "sufficient_data": enough or bool(quality_deltas),
+            "drifted": bool(signals),
             "signals": signals, "tool_use_divergence": jsd, "rate_deltas": deltas,
+            "quality_deltas": quality_deltas,
             "current": current, "baseline": baseline}
+
+
+def record_quality(ledger, session: Session, *, tenant_id: str, agent_id: str, actor: dict,
+                   metric: str, score: float, source: str = "", task_id: str | None = None,
+                   model_id: str = "", evidence: str = "") -> dict:
+    """Put one quality score for an agent's output on the ledger."""
+    if isinstance(score, bool) or not isinstance(score, (int, float)) \
+            or not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError("score must be a number from 0 to 1 (higher is better)")
+    metric = (metric or "").strip()
+    if not metric or len(metric) > 64:
+        raise ValueError("metric must be a name of 1 to 64 characters")
+    context = {"metric": metric, "score": float(score), "source": source[:64],
+               "model_id": model_id[:128]}
+    ledger.append(session, tenant_id=tenant_id, task_id=task_id, event_type=QUALITY_EVENT,
+                  actor={**actor, "agent_id": agent_id}, action="agent.quality",
+                  inputs={"evidence": evidence[:2000]}, result="ok", context=context)
+    return {"agent_id": agent_id, **context, "task_id": task_id}

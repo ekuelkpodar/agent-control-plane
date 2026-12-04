@@ -291,6 +291,26 @@ class Authenticator:
         self._settings = settings
         self._session_factory = session_factory
         self._oidc = OIDCVerifier(settings)
+        from acp.identity.workload import parse_workload_map
+
+        self._workloads = parse_workload_map(settings.spiffe_id_map)
+
+    @property
+    def workloads_enabled(self) -> bool:
+        return bool(self._settings.spiffe_trust_domain and self._workloads)
+
+    def authenticate_workload(self, cert_der: bytes) -> TenantContext:
+        """A client certificate the TLS listener verified, read as an X.509-SVID."""
+        from acp.identity.workload import WorkloadIdentityError, resolve_workload
+
+        try:
+            identity, grant = resolve_workload(cert_der, self._settings.spiffe_trust_domain,
+                                               self._workloads)
+        except WorkloadIdentityError as exc:
+            log.warning("workload certificate refused: %s", exc)
+            raise AuthError(401, "unauthorized: workload identity not accepted") from None
+        return TenantContext(tenant_id=grant["tenant"], principal=identity, role=grant["role"],
+                             auth_method="spiffe")
 
     def authenticate(self, authorization: str, tenant_header: str) -> TenantContext:
         if not authorization.startswith("Bearer "):

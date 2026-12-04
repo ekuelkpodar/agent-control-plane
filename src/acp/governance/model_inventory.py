@@ -3,7 +3,9 @@
 Inventory
     Every model an agent may call is a record with an owner, a purpose, a risk
     tier, a hosting region and an approval state. A model is approved by
-    someone other than the person who registered it. With model approval
+    someone other than the person who registered it, and only once the
+    evaluation results recorded against it meet the thresholds configured for
+    its risk tier (``ACP_MODEL_EVALUATION_GATES``). With model approval
     required (always in production) an agent cannot be activated on, or call,
     a model that is not approved.
 
@@ -62,19 +64,98 @@ def get(session: Session, tenant_id: str, model_id: str) -> ModelRecord:
 
 
 def approve(session: Session, *, tenant_id: str, model_id: str, approver: str,
-            validation: dict | None = None) -> ModelRecord:
+            validation: dict | None = None, settings=None) -> ModelRecord:
     row = get(session, tenant_id, model_id)
     if row.status == "retired":
         raise Conflict("a retired model cannot be approved")
     if row.created_by and row.created_by == approver:
         raise PolicyDenied("independent validation: the person who registered a model "
                            "cannot approve it")
+    gates = gate_status(settings, row) if settings is not None else {"passed": True, "checks": []}
+    if not gates["passed"]:
+        failing = ", ".join(
+            f"{c['metric']} ({'no result' if c['value'] is None else c['value']})"
+            for c in gates["checks"] if not c["passed"])
+        raise PolicyDenied(f"evaluation gate not met for a {row.risk_tier}-risk model: {failing}")
     row.status = "approved"
     row.approved_by = approver
     row.approved_at = utcnow()
-    row.validation = {**(row.validation or {}), **(validation or {})}
+    # The evidence the approver adds cannot replace the recorded evaluations.
+    extra = {k: v for k, v in (validation or {}).items() if k not in ("evaluations", "gates")}
+    row.validation = {**(row.validation or {}), **extra, "gates": gates["checks"]}
     session.flush()
     return row
+
+
+def evaluation_gates(settings, risk_tier: str) -> dict[str, dict]:
+    """The thresholds that apply to ``risk_tier``: its own and those of every
+    lower tier (a stricter tier never has fewer gates)."""
+    import json
+
+    raw = (getattr(settings, "model_evaluation_gates", "") or "").strip()
+    if not raw:
+        return {}
+    try:
+        configured = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"ACP_MODEL_EVALUATION_GATES is not valid JSON: {exc}") from exc
+    gates: dict[str, dict] = {}
+    for tier in RISK_TIERS[: RISK_TIERS.index(risk_tier) + 1]:
+        for metric, bound in (configured.get(tier) or {}).items():
+            if isinstance(bound, (int, float)):
+                bound = {"min": bound}
+            if not isinstance(bound, dict) or not set(bound) <= {"min", "max"} or not bound:
+                raise ValueError(f"gate for {tier}.{metric} must be a number or "
+                                 "an object with min and/or max")
+            gates[metric] = {k: float(v) for k, v in bound.items()}
+    return gates
+
+
+def record_evaluation(session: Session, *, tenant_id: str, model_id: str, recorded_by: str,
+                      suite: str, metrics: dict[str, float], dataset_digest: str = "",
+                      evidence: str = "") -> dict:
+    """Attach the result of an evaluation run to a model. Results accumulate;
+    the gate looks at the latest value of each metric."""
+    import math
+
+    row = get(session, tenant_id, model_id)
+    if row.status == "retired":
+        raise Conflict("a retired model cannot be evaluated")
+    if not suite or not metrics:
+        raise ValueError("an evaluation needs a suite name and at least one metric")
+    clean: dict[str, float] = {}
+    for name, value in metrics.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value):
+            raise ValueError(f"metric {name!r} must be a finite number")
+        clean[str(name)] = float(value)
+    entry = {"id": new_id(), "suite": suite, "metrics": clean, "dataset_digest": dataset_digest,
+             "evidence": evidence, "recorded_by": recorded_by,
+             "recorded_at": utcnow().isoformat()}
+    validation = dict(row.validation or {})
+    validation["evaluations"] = [*(validation.get("evaluations") or []), entry]
+    row.validation = validation
+    session.flush()
+    return entry
+
+
+def gate_status(settings, row: ModelRecord) -> dict:
+    """Each gate for this model's tier against the latest recorded value."""
+    latest: dict[str, dict] = {}
+    for entry in (row.validation or {}).get("evaluations") or []:
+        for metric, value in (entry.get("metrics") or {}).items():
+            latest[metric] = {"value": value, "evaluation_id": entry.get("id"),
+                              "recorded_by": entry.get("recorded_by")}
+    checks, passed = [], True
+    for metric, bound in evaluation_gates(settings, row.risk_tier).items():
+        got = latest.get(metric)
+        ok = got is not None and (
+            ("min" not in bound or got["value"] >= bound["min"])
+            and ("max" not in bound or got["value"] <= bound["max"]))
+        passed = passed and ok
+        checks.append({"metric": metric, **bound, "value": got["value"] if got else None,
+                       "evaluation_id": got["evaluation_id"] if got else None, "passed": ok})
+    return {"passed": passed, "checks": checks}
 
 
 def retire(session: Session, *, tenant_id: str, model_id: str) -> ModelRecord:
@@ -136,10 +217,10 @@ def check_model(session: Session, settings, tenant_id: str, provider: str, name:
 
 
 def check_tool_region(session: Session, tenant_id: str, tool: dict) -> None:
-    """For a region-pinned tenant, a tool that leaves the control plane (HTTP)
-    must declare the same region."""
+    """For a region-pinned tenant, a tool that leaves the control plane (HTTP
+    or a remote MCP server) must declare the same region."""
     meta = tool.get("metadata") or {}
-    if not meta.get("http"):
+    if not (meta.get("http") or meta.get("mcp")):
         return
     pinned = tenant_region(session, tenant_id)
     if not pinned:

@@ -215,6 +215,15 @@ def test_tenant_policy_is_versioned_and_enforced(app_client, H):
     assert len(client.get("/api/v1/policies", headers=H(role="auditor")).json()["history"]) == 2
 
 
+def test_policy_packs_without_opa_deny_instead_of_being_ignored(app_client, H):
+    client, _ = app_client
+    tool = mk_tool(client, H(), "mock_echo")
+    agent = mk_agent(client, H(), "a", [tool["id"]])
+    client.put("/api/v1/policies", headers=H(), json={"content": {"packs": ["hipaa"]}})
+    r = _invoke(client, H(), tool, agent, {})
+    assert r.status_code == 403 and "need the OPA engine" in r.text
+
+
 # ---------------------------------------------------------------- kill switches
 
 def test_kill_switches(app_client, H):

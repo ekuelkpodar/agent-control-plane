@@ -80,13 +80,19 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
     uses_vault = (settings.signer_backend.lower() == "vault-transit"
                   or bool(settings.data_encryption_transit_key))
     vault = build_vault_client(settings) if uses_vault else None
+    kms = None
+    if settings.signer_backend.lower() == "aws-kms" or settings.data_encryption_kms_key_id:
+        from acp.core.aws_kms import build_kms_client
+
+        kms = build_kms_client(settings)
     ledger_signer = build_signer(settings, purpose="Audit ledger", vault=vault,
                                  seed_b64=settings.ledger_signing_key_b64,
-                                 transit_key=settings.ledger_transit_key)
+                                 transit_key=settings.ledger_transit_key,
+                                 kms=kms, kms_key=settings.ledger_kms_key_id)
     retired = KeyRing([k for k in settings.ledger_verify_keys_b64.split(",") if k.strip()])
     from acp.governance.timestamp import TimestampAuthority
 
-    ledger = AuditLedger(ledger_signer, retired, build_cipher(settings, vault),
+    ledger = AuditLedger(ledger_signer, retired, build_cipher(settings, vault, kms),
                          tsa=TimestampAuthority.from_settings(settings))
     if settings.redis_url:
         event_bus: EventBus = RedisStreamsEventBus(settings.redis_url)
@@ -103,7 +109,8 @@ def build_container(settings: Settings | None = None, *, component: str = "api")
         delegation_issuer=DelegationIssuer(build_signer(
             settings, purpose="Delegation token", vault=vault,
             seed_b64=settings.delegation_signing_key_b64,
-            transit_key=settings.delegation_transit_key)),
+            transit_key=settings.delegation_transit_key,
+            kms=kms, kms_key=settings.delegation_kms_key_id)),
         secret_broker=build_secret_broker(settings),
         sealer=RegistrySealer(ledger_signer, ledger.keyring),
         tool_executor=DispatchingToolExecutor(settings),

@@ -6,8 +6,8 @@ credentials here at once, and with ``ACP_SCIM_ENFORCED`` an SSO user who is
 not provisioned and active is refused.
 
 Supported: create, read, replace, PATCH (add/replace/remove on the common
-paths), delete, and ``filter=<attr> eq "<value>"`` on userName, externalId and
-displayName. Bulk, sorting, ETags and complex filters are not.
+paths), delete, filter expressions (``acp.identity.scim_filter``) and Bulk
+with ``bulkId`` references. Sorting and ETags are not.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from acp.core.container import AppContainer
 from acp.core.tenant import TenantContext
 from acp.core.utils import new_id, utcnow
 from acp.db.models import ApiKey, ScimGroup, ScimUser
+from acp.identity import scim_filter
 
 router = APIRouter(prefix="/scim/v2", tags=["scim"])
 
@@ -34,7 +35,10 @@ LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error"
 PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 MEDIA = "application/scim+json"
-_FILTER = re.compile(r'^\s*(\w+)\s+eq\s+"([^"]*)"\s*$', re.IGNORECASE)
+BULK_REQUEST = "urn:ietf:params:scim:api:messages:2.0:BulkRequest"
+BULK_RESPONSE = "urn:ietf:params:scim:api:messages:2.0:BulkResponse"
+BULK_MAX_OPERATIONS = 500
+BULK_MAX_BYTES = 1024 * 1024
 _MEMBER_PATH = re.compile(r'^members\[value\s+eq\s+"([^"]+)"\]$', re.IGNORECASE)
 
 guard = require("scim.manage")
@@ -99,13 +103,15 @@ def _listing(items: list[dict], start: int, count: int) -> JSONResponse:
                 "itemsPerPage": len(page), "Resources": page})
 
 
-def _filtered(query, model, filter_: str | None, columns: dict):
+def _filtered(items: list[dict], filter_: str | None) -> list[dict]:
+    """The resources that satisfy a SCIM filter expression."""
     if not filter_:
-        return query
-    m = _FILTER.match(filter_)
-    if not m or m.group(1).lower() not in columns:
-        raise ScimProblem(400, "unsupported filter", "invalidFilter")
-    return query.where(columns[m.group(1).lower()] == m.group(2))
+        return items
+    try:
+        tree = scim_filter.parse(filter_)
+    except scim_filter.FilterError as exc:
+        raise ScimProblem(400, f"invalid filter: {exc}", "invalidFilter") from exc
+    return [item for item in items if scim_filter.matches(tree, item)]
 
 
 def _get(session: Session, model, tenant_id: str, rid: str):
@@ -166,8 +172,9 @@ def _after_user_change(container, session, tenant, row: ScimUser, was_active: bo
 def service_provider_config(tenant: TenantContext = Depends(guard)):
     off = {"supported": False}
     return _ok({"schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
-                "patch": {"supported": True}, "bulk": {**off, "maxOperations": 0,
-                                                       "maxPayloadSize": 0},
+                "patch": {"supported": True},
+                "bulk": {"supported": True, "maxOperations": BULK_MAX_OPERATIONS,
+                         "maxPayloadSize": BULK_MAX_BYTES},
                 "filter": {"supported": True, "maxResults": 1000}, "changePassword": off,
                 "sort": off, "etag": off,
                 "authenticationSchemes": [{"type": "oauthbearertoken", "name": "Bearer token",
@@ -205,11 +212,10 @@ def list_users(request: Request, filter: str | None = None, startIndex: int = 1,
                count: int = 100, session: Session = Depends(get_session),
                tenant: TenantContext = Depends(guard)):
     def run():
-        q = _filtered(select(ScimUser).where(ScimUser.tenant_id == tenant.tenant_id), ScimUser,
-                      filter, {"username": ScimUser.user_name,
-                               "externalid": ScimUser.external_id})
-        rows = session.execute(q.order_by(ScimUser.created_at)).scalars().all()
-        return _listing([_user(r, request) for r in rows], startIndex, min(count, 1000))
+        rows = session.execute(select(ScimUser).where(ScimUser.tenant_id == tenant.tenant_id)
+                               .order_by(ScimUser.created_at)).scalars().all()
+        return _listing(_filtered([_user(r, request) for r in rows], filter), startIndex,
+                        min(count, 1000))
 
     return _handled(run)
 
@@ -365,11 +371,10 @@ def list_groups(request: Request, filter: str | None = None, startIndex: int = 1
                 count: int = 100, session: Session = Depends(get_session),
                 tenant: TenantContext = Depends(guard)):
     def run():
-        q = _filtered(select(ScimGroup).where(ScimGroup.tenant_id == tenant.tenant_id),
-                      ScimGroup, filter, {"displayname": ScimGroup.display_name,
-                                          "externalid": ScimGroup.external_id})
-        rows = session.execute(q.order_by(ScimGroup.created_at)).scalars().all()
-        return _listing([_group(r, request) for r in rows], startIndex, min(count, 1000))
+        rows = session.execute(select(ScimGroup).where(ScimGroup.tenant_id == tenant.tenant_id)
+                               .order_by(ScimGroup.created_at)).scalars().all()
+        return _listing(_filtered([_group(r, request) for r in rows], filter), startIndex,
+                        min(count, 1000))
 
     return _handled(run)
 
@@ -445,3 +450,118 @@ def delete_group(group_id: str, session: Session = Depends(get_session),
         return Response(status_code=204)
 
     return _handled(run)
+
+
+# ----------------------------------------------------------------------- bulk
+
+class _SubRequest:
+    """What a resource handler needs from a request, for one bulk operation."""
+
+    def __init__(self, parent: Request, data):
+        self.base_url = parent.base_url
+        self._data = data
+
+    async def json(self):
+        return self._data
+
+
+_BULK_PATH = re.compile(r"^/(Users|Groups)(?:/([^/]+))?$")
+
+
+def _resolve_bulk_ids(value, known: dict[str, str]):
+    """Replace ``bulkId:<id>`` references with the ids created earlier in the request."""
+    if isinstance(value, str) and value.startswith("bulkId:"):
+        ref = value[len("bulkId:"):]
+        if ref not in known:
+            raise ScimProblem(409, f"bulkId {ref!r} does not refer to a resource created "
+                                   "earlier in this request", "invalidValue")
+        return known[ref]
+    if isinstance(value, list):
+        return [_resolve_bulk_ids(v, known) for v in value]
+    if isinstance(value, dict):
+        return {k: _resolve_bulk_ids(v, known) for k, v in value.items()}
+    return value
+
+
+@router.post("/Bulk")
+async def bulk(request: Request, session: Session = Depends(get_session),
+               tenant: TenantContext = Depends(guard),
+               container: AppContainer = Depends(get_container)):
+    """Several operations in one request (RFC 7644 section 3.7). Each operation
+    succeeds or fails on its own; a failed one leaves nothing behind."""
+    import json as _jsonlib
+
+    raw = await request.body()
+    if len(raw) > BULK_MAX_BYTES:
+        return _error(ScimProblem(413, "bulk request is too large", "tooLarge"))
+    try:
+        body = _jsonlib.loads(raw)
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or BULK_REQUEST not in (body.get("schemas") or []):
+        return _error(ScimProblem(400, "BulkRequest schema required", "invalidSyntax"))
+    operations = body.get("Operations")
+    if not isinstance(operations, list) or not operations:
+        return _error(ScimProblem(400, "Operations is required", "invalidSyntax"))
+    if len(operations) > BULK_MAX_OPERATIONS:
+        return _error(ScimProblem(413, f"at most {BULK_MAX_OPERATIONS} operations", "tooMany"))
+    fail_on_errors = int(body.get("failOnErrors") or 0)
+
+    handlers = {
+        ("POST", "Users"): create_user, ("PUT", "Users"): replace_user,
+        ("PATCH", "Users"): patch_user, ("DELETE", "Users"): delete_user,
+        ("POST", "Groups"): create_group, ("PUT", "Groups"): replace_group,
+        ("PATCH", "Groups"): patch_group, ("DELETE", "Groups"): delete_group,
+    }
+    known: dict[str, str] = {}
+    results, errors = [], 0
+    for op in operations:
+        op = op if isinstance(op, dict) else {}
+        method = str(op.get("method") or "").upper()
+        entry: dict = {"method": method}
+        if op.get("bulkId") is not None:
+            entry["bulkId"] = str(op["bulkId"])
+        savepoint = session.begin_nested()
+        try:
+            path = "/".join(_resolve_bulk_ids(part, known)
+                            for part in str(op.get("path") or "").split("/"))
+            m = _BULK_PATH.match(path)
+            handler = handlers.get((method, m.group(1))) if m else None
+            if handler is None:
+                raise ScimProblem(400, f"unsupported bulk operation {method} {path}",
+                                  "invalidPath")
+            rid = m.group(2)
+            if (method == "POST") == bool(rid):
+                raise ScimProblem(400, "POST takes a collection path; other methods a resource",
+                                  "invalidPath")
+            if method == "POST" and "bulkId" not in entry:
+                raise ScimProblem(400, "POST operations need a bulkId", "invalidValue")
+            sub = _SubRequest(request, _resolve_bulk_ids(op.get("data") or {}, known))
+            common = {"session": session, "tenant": tenant, "container": container}
+            if method == "POST":
+                response = await handler(sub, **common)
+            elif method == "DELETE":
+                response = handler(rid, **common)
+            else:
+                response = await handler(rid, sub, **common)
+        except ScimProblem as exc:
+            response = _error(exc)
+        status = response.status_code
+        entry["status"] = str(status)
+        payload = _jsonlib.loads(response.body) if getattr(response, "body", b"") else None
+        if status >= 400:
+            savepoint.rollback()
+            errors += 1
+            entry["response"] = payload
+        else:
+            savepoint.commit()
+            if isinstance(payload, dict) and payload.get("id"):
+                entry["location"] = payload["meta"]["location"]
+                if method == "POST":
+                    known[entry["bulkId"]] = payload["id"]
+            elif method == "DELETE":
+                entry["location"] = f"{str(request.base_url).rstrip('/')}/scim/v2{path}"
+        results.append(entry)
+        if fail_on_errors and errors >= fail_on_errors:
+            break
+    return _ok({"schemas": [BULK_RESPONSE], "Operations": results})

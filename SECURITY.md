@@ -47,6 +47,12 @@ security boundary**: every property below is enforced by the control plane.
 | Model inventory, residency, drift | Agents run only on models approved by a second person; tenants pinned to a region are refused elsewhere; behavioural drift is recorded. | `tests/security/test_models_residency.py` |
 | SAML and SCIM | Signed-assertion SSO against pinned certificates; SCIM provisioning; deprovisioning revokes access at once. | `tests/security/test_sso_scim.py` |
 | Mutual TLS | The API listener can require client certificates; OPA and Vault clients present theirs. | `tests/security/test_mtls.py` |
+| Workload identity | A client certificate that is a SPIFFE X.509-SVID in the configured trust domain authenticates as the tenant and role mapped to its ID; no API key. | `tests/security/test_mtls.py` |
+| Keys in AWS KMS | `ACP_SIGNER_BACKEND=aws-kms`: signatures are made by an asymmetric KMS key and data keys are wrapped by a KMS key. | `tests/unit/test_aws_kms.py` |
+| SAML logout and encryption | IdP-initiated single logout revokes the user's sessions; encrypted assertions (AES-GCM under RSA-OAEP) are accepted and must still be signed. | `tests/security/test_sso_scim.py` |
+| SCIM filters and bulk | Full RFC 7644 filter grammar; Bulk with `bulkId` references, each operation in its own savepoint. | same |
+| Revocation proof for trusted time | The timestamp authority certificate's OCSP response is fetched with each token, stored with the checkpoint and verified offline. | `tests/unit/test_timestamp.py` |
+| Output-quality monitoring | Quality scores recorded against an agent are ledger entries; a fall against the agent's baseline is a drift signal. | `tests/security/test_models_residency.py` |
 
 ## Limits you should know about
 
@@ -55,17 +61,33 @@ security boundary**: every property below is enforced by the control plane.
   reviewed by an auditor. Only you can commission these.
   `docs/security/assessment-readiness.md` lists what an assessor will need.
 - **SAML** was tested against this repository's own test identity provider and
-  hostile variants of its messages, not against a commercial IdP. It accepts
-  IdP-initiated responses only and no encrypted assertions. Have it reviewed
-  before relying on it; OIDC remains the better-trodden path.
+  hostile variants of its messages, not against a commercial IdP. That
+  includes encrypted assertions and single logout. It does not sign its
+  AuthnRequests, and logout is over the POST binding only (no SOAP back
+  channel). Have it reviewed before relying on it; OIDC remains the
+  better-trodden path.
 - **Trusted timestamps** are trusted by pinning the authority's certificate.
-  There is no revocation checking of that certificate.
+  Revocation is checked against CRLs you supply (`ACP_TSA_CRL_FILE`,
+  `acp-audit-verify --tsa-crl`), which nothing fetches for you, or by OCSP
+  (`ACP_TSA_OCSP=true`), which is fetched with each token. If the responder
+  cannot be reached the token is kept without a proof and an error is logged;
+  `acp-audit-verify --require-tsa-ocsp` refuses such checkpoints. The OCSP code
+  was tested against a responder built in the tests, not a public authority's.
 - **Tool sandbox** is process-level (separate process, empty environment,
   rlimits, network namespace). It is not a microVM. For untrusted code set a
   sandboxed `runtimeClassName` (gVisor, Kata) as well.
-- **HTTP tool egress** checks the resolved address before connecting; a DNS
-  answer that changes between check and connect is not defended in-process.
-  Keep the network policy as the backstop.
+- **HTTP and MCP tool egress** connects to the address that passed the check,
+  so DNS rebinding is not usable against it. The network policy is still the
+  control for anything that does not go through the tool runtime (sandboxed
+  code that is allowed network access, for example).
+- **MCP** support is a client for `tools/call` over Streamable HTTP, tested
+  against this repository's own fake server, not against third-party MCP
+  servers. A tool's result is untrusted text: pinning the definition stops a
+  changed description, not a malicious answer.
+- **Policy packs** (PCI DSS, HIPAA, SOX, EU AI Act) enforce what you declare in
+  tool metadata and tenant policy. They are a starting point written by the
+  authors, not a legal interpretation, and a tool that is mislabelled is not
+  caught.
 - **Redaction** of free text is pattern-based and best effort. Use strict mode
   (allow-list) for the plaintext event log, mark sensitive fields with
   `x-sensitive`, and plug a detector in for your data types.
@@ -74,10 +96,22 @@ security boundary**: every property below is enforced by the control plane.
 - **Residency** is enforced at the control plane (which deployment serves a
   tenant, which models and HTTP tools it may use). Where your database and
   backups physically live is your infrastructure's job.
-- **Drift monitoring** watches behaviour (tool use, denial and failure rates),
-  not output quality.
-- **No workload identity (SPIFFE)**, no SCIM bulk or complex filters, no
-  SP-initiated SAML.
+- **Drift monitoring** watches behaviour (tool use, denial and failure rates)
+  and the quality scores you send it. The control plane does not judge output
+  itself: without a reviewer, evaluator or suite posting scores to
+  `POST /api/v1/agents/{id}/quality`, quality is not monitored.
+- **Evaluation gates** check that recorded results meet your thresholds. The
+  control plane does not run the evaluation or judge its quality.
+- **AWS KMS** is the only cloud KMS with an adapter (use Vault for others). It
+  was tested against the published request-signing vector and a KMS emulation
+  in this repository, never against AWS. Try it in a non-production account
+  first.
+- **SPIFFE** identity is read from a certificate the TLS listener has already
+  verified against `ACP_TLS_CLIENT_CA_FILE`. There is no Workload API client:
+  rotating the trust bundle means replacing that file and restarting, and
+  federation between trust domains is not supported. It was tested with
+  certificates made in the tests, not with SPIRE. It needs the service to
+  terminate TLS itself; behind a mesh that terminates TLS it does not apply.
 
 See `docs/compliance/control-mapping.md` for the split between what the
 software enforces and what the operator must do, and

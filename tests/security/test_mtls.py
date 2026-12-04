@@ -120,3 +120,120 @@ def test_tls_options_validation():
         tls_options(Settings(tls_require_client_cert=True))
     with pytest.raises(RuntimeError):
         tls_options(Settings(tls_cert_file="a", tls_key_file="b", tls_require_client_cert=True))
+
+
+# ------------------------------------------------- workload identity (SPIFFE)
+def _svid(tmp_path, name, ca_key, ca_name, uris):
+    from datetime import timedelta as td
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    b = (x509.CertificateBuilder().subject_name(x509.Name([]))
+         .issuer_name(ca_name).public_key(key.public_key())
+         .serial_number(x509.random_serial_number())
+         .not_valid_before(utcnow() - td(minutes=5)).not_valid_after(utcnow() + td(hours=1))
+         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+         .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                        critical=False))
+    if uris:
+        b = b.add_extension(x509.SubjectAlternativeName(
+            [x509.UniformResourceIdentifier(u) for u in uris]), critical=True)
+    cert = b.sign(ca_key, hashes.SHA256())
+    return (_write(tmp_path / f"{name}.pem", cert=cert), _write(tmp_path / f"{name}.key", key))
+
+
+@pytest.fixture()
+def spiffe_server(tmp_path):
+    import json
+    import ssl
+
+    from acp.api.app import create_app, tls_options
+    from acp.core.config import Settings
+    from acp.db import reset_db_cache
+
+    ca_key, ca_cert, ca_name = _cert("spire ca", ca=True)
+    s_key, s_cert, _ = _cert("acp-api", ca_key, ca_name, san="127.0.0.1")
+    ca = _write(tmp_path / "ca.pem", cert=ca_cert)
+    table = {
+        "spiffe://corp.example/ns/agents/sa/planner": {"tenant": "t1", "role": "agent_operator"},
+        "spiffe://corp.example/ns/audit/*": {"tenant": "t1", "role": "auditor"},
+        "spiffe://corp.example/ns/audit/sa/reader": {"tenant": "t2", "role": "viewer"},
+    }
+    cfg = Settings(database_url=f"sqlite:///{tmp_path / 't.db'}", api_key="k" * 30,
+                   tls_cert_file=_write(tmp_path / "s.pem", cert=s_cert),
+                   tls_key_file=_write(tmp_path / "s.key", s_key),
+                   tls_client_ca_file=ca, spiffe_trust_domain="corp.example",
+                   spiffe_id_map=json.dumps(table))
+    reset_db_cache()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_app(cfg), host="127.0.0.1", port=port,
+                                           log_level="error", **tls_options(cfg)))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    assert server.started
+
+    def client(*uris, name=None):
+        ctx = ssl.create_default_context(cafile=ca)
+        if name:
+            ctx.load_cert_chain(*_svid(tmp_path, name, ca_key, ca_name, list(uris)))
+        return httpx.Client(verify=ctx, base_url=f"https://127.0.0.1:{port}")
+
+    yield client
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+def test_workload_authenticates_with_its_svid(spiffe_server):
+    who = "/api/v1/whoami"
+    with spiffe_server("spiffe://corp.example/ns/agents/sa/planner", name="planner") as c:
+        body = c.get(who).json()
+        assert body["principal"] == "spiffe://corp.example/ns/agents/sa/planner"
+        assert (body["tenant_id"], body["role"], body["auth_method"]) == (
+            "t1", "agent_operator", "spiffe")
+        # the role is enforced like any other: an operator cannot mint credentials
+        assert c.post("/api/v1/api-keys", json={"principal": "x", "role": "viewer"}).status_code == 403
+        # headers still cannot change who the caller is
+        assert c.get(who, headers={"X-Tenant-ID": "t2", "X-Role": "tenant_admin"}).json()[
+            "tenant_id"] == "t1"
+    # prefix rule, and the more specific entry wins over it
+    with spiffe_server("spiffe://corp.example/ns/audit/sa/exporter", name="exp") as c:
+        assert c.get(who).json()["role"] == "auditor"
+    with spiffe_server("spiffe://corp.example/ns/audit/sa/reader", name="reader") as c:
+        assert (c.get(who).json()["tenant_id"], c.get(who).json()["role"]) == ("t2", "viewer")
+
+
+def test_unregistered_foreign_or_malformed_workloads_are_refused(spiffe_server):
+    who = "/api/v1/whoami"
+    cases = {
+        "unknown": ["spiffe://corp.example/ns/other/sa/x"],
+        "foreign": ["spiffe://evil.example/ns/agents/sa/planner"],
+        "lookalike": ["spiffe://corp.example.evil.test/ns/agents/sa/planner"],
+        "two": ["spiffe://corp.example/ns/agents/sa/planner", "spiffe://corp.example/ns/audit/x"],
+        "nouri": [],
+    }
+    for name, uris in cases.items():
+        with spiffe_server(*uris, name=name) as c:
+            assert c.get(who).status_code == 401, name
+    # no certificate at all: the ordinary rule (a bearer credential is required)
+    with spiffe_server() as c:
+        assert c.get(who).status_code == 401
+        assert c.get(who, headers={"Authorization": "Bearer " + "k" * 30,
+                                   "X-Tenant-ID": "t9"}).json()["auth_method"] == "bootstrap"
+
+
+def test_workload_map_is_validated():
+    from acp.identity.workload import parse_workload_map
+
+    for bad in ('{"spiffe://d/x": {"tenant": "t", "role": "platform_admin"}}',
+                '{"spiffe://d/x": {"tenant": "t", "role": "nope"}}',
+                '{"https://d/x": {"tenant": "t", "role": "viewer"}}',
+                '{"spiffe://d/*/x": {"tenant": "t", "role": "viewer"}}',
+                '{"spiffe://d/x": {"role": "viewer"}}', "{"):
+        with pytest.raises(ValueError):
+            parse_workload_map(bad)
+    assert parse_workload_map("") == {}

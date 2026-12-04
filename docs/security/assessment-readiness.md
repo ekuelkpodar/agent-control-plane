@@ -34,7 +34,7 @@ regulated-enterprise-readiness.md` (the original findings and their status).
 | Segregation of duties | approval entries naming distinct approvers; `ModelApproved`, agent validation events |
 | Change control | `AgentUpdated`, `PolicyChanged`, policy digests on every decision |
 | Configuration baseline | `GET /api/v1/admin/posture` |
-| Installation verification | `scripts/smoke_test.py <url> <key>` |
+| Installation verification | `scripts/smoke_test.py <url> <key>`; qualification record from `scripts/validation_kit.py` (`docs/compliance/validation.md`) |
 | Software bill of materials and scan results | CI artifacts; image signature and provenance from the release workflow |
 
 ## What the control mapping is

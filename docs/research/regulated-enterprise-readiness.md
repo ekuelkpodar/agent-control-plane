@@ -497,14 +497,16 @@ Section 9 is kept as written for v0.2.0. This section supersedes 9.3 and 9.4.
 | Audit write failure only logged | The record is spooled to disk and replayed into the ledger by the worker. The denial stands either way. |
 | 0.1 data must be recreated | `acp-admin upgrade-from-0.1` migrates a 0.1 database in place and archives the old ledger for `verify-legacy-archive`; tested against a database produced by the 0.1 code. |
 | `ACP_JWT_SECRET`, `decided_by` | The behaviour is intentional: a shared symmetric secret and a caller-named approver were the defects. For compatibility the API accepts a `decided_by` field from 0.1 clients and ignores it (the decision is attributed to the caller), and the posture report warns when `ACP_JWT_SECRET` is still set. |
-| RFC 3161 timestamps | Done, with a pinned authority certificate. No revocation checking. |
+| RFC 3161 timestamps | Done, with a pinned authority certificate and revocation checking against operator-supplied CRLs or an OCSP response fetched and stored with each token. |
 | Signed policy bundles, shadow evaluation | Done. |
 | Approval escalation and delegation | Done. |
 | Dynamic Vault secrets | Done, restricted to configured path prefixes. |
 | Per-tool egress allowlists, sandbox | Done. The sandbox is process-level, not a microVM. |
-| Model inventory, drift monitoring | Done. Drift is behavioural (tool use, denial and failure rates), not output quality. |
+| Model inventory, drift monitoring | Done. Drift covers behaviour (tool use, denial and failure rates) and quality scores supplied by the operator's reviewers or evaluators; the control plane does not judge output itself. |
 | mTLS | Done on the API listener and towards OPA and Vault. |
-| SAML and SCIM | Done: IdP-initiated SAML with signed assertions, SCIM Users and Groups. Tested against this repository's own test IdP only. |
+| Workload identity | SPIFFE X.509-SVIDs on the mTLS listener map to a tenant and role. No Workload API client and no federation. |
+| Cloud KMS | AWS KMS signer and key wrapper. Tested against an emulation, not AWS. Other clouds go through Vault. |
+| SAML and SCIM | Done: IdP- and SP-initiated SAML with signed (optionally encrypted) assertions and single logout; SCIM Users and Groups with RFC 7644 filters and Bulk. Tested against this repository's own test IdP only. |
 | FIPS build | A UBI-based image and a P-256 path; CI builds it and the self-check passes with the OpenSSL FIPS provider forced on. Not run on a FIPS-mode host; not assessed. |
 | Data residency | Done at the control plane. Physical location of data is the operator's infrastructure. |
 | Helm chart, air-gapped install | Chart installed in CI; bundle built, checksum-verified, loaded and tamper-tested in CI. No real disconnected install has been performed. |
@@ -514,9 +516,17 @@ Section 9 is kept as written for v0.2.0. This section supersedes 9.3 and 9.4.
 - Penetration test, SOC 2, ISO 27001 and an auditor's review of the control
   mapping need an independent third party. `docs/security/assessment-readiness.md`
   prepares for them; it does not replace them.
-- From section 5: regime policy packs, MCP integration, evaluation gates on
-  model output quality, SPIFFE workload identity, fault-injection tests and a
-  validation kit (IQ/OQ/PQ) are not implemented.
+- From section 5, done after the first 0.3 pass: regime policy packs (PCI
+  DSS, HIPAA, SOX, EU AI Act), MCP tools, evaluation gates on model approval,
+  fault-injection tests, and an IQ/OQ kit with a PQ template.
+- Done in a later pass: SPIFFE workload identity, an AWS KMS adapter, SAML
+  single logout and encrypted assertions, SCIM filters and Bulk, OCSP for the
+  timestamp authority's certificate, and monitoring of output quality from
+  supplied scores.
+- Still not implemented: KMS adapters for other clouds (use Vault), a SPIFFE
+  Workload API client and trust-domain federation, signed AuthnRequests, the
+  SAML SOAP logout binding, and any judgement of output quality by the control
+  plane itself.
 
 ### 10.3 Verification limits
 
@@ -524,7 +534,18 @@ Section 9 is kept as written for v0.2.0. This section supersedes 9.3 and 9.4.
   written for this project and tested against hostile inputs produced here.
   They have not had independent review or been run against a commercial IdP
   or a public timestamp authority.
-- The kind cluster's default network plugin does not enforce NetworkPolicy,
-  so the chart's policies are schema-valid but their effect is unobserved.
-- The release workflow (signing, provenance, SBOM publication) is unexercised.
+- The chart's network policies are observed in the CI cluster (the API is
+  unreachable from outside the ingress namespace; an API pod cannot open a
+  port the chart does not list). Other network plugins were not tried.
+- The MCP client was tested against a fake server written here, and the
+  policy packs against inputs written here; neither has met a third-party
+  system or a compliance reviewer.
+- The AWS KMS adapter was tested against the published SigV4 vector and a KMS
+  emulation written here; the SPIFFE path with certificates made in the tests,
+  not SPIRE; OCSP against a responder built in the tests. None has met the
+  real service.
+- The release workflow is unexercised: it runs only on a version tag. CI
+  rehearses its build, attestations and signing against a registry inside the
+  job with a throwaway key, which leaves keyless signing and the GitHub
+  attestation untested.
 

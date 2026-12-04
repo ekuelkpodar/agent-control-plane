@@ -90,11 +90,17 @@ def record_event(
         "correlation_id": correlation_id, "payload": payload or {},
     }))
     session.flush()
-    bus.publish(event_type, {
-        "event_id": event.id, "tenant_id": tenant_id, "type": event_type,
-        "task_id": task_id, "agent_id": agent_id,
-        "correlation_id": correlation_id, "payload": payload or {},
-    })
+    # Best effort: the outbox row above is the durable copy and the worker
+    # relays it. A bus outage must not fail the request that produced the event.
+    try:
+        bus.publish(event_type, {
+            "event_id": event.id, "tenant_id": tenant_id, "type": event_type,
+            "task_id": task_id, "agent_id": agent_id,
+            "correlation_id": correlation_id, "payload": payload or {},
+        })
+    except Exception as exc:
+        log.warning("event bus unavailable, %s left in the outbox for the worker: %s",
+                    event_type, exc)
     return event
 
 

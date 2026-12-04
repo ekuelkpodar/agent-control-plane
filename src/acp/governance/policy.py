@@ -50,6 +50,17 @@ class MinimalRuleEngine:
         tenant_policy = ctx.get("tenant_policy") or {}
         kind = ctx.get("kind", "")
 
+        # Regulatory packs are Rego and need OPA. Ignoring them here would
+        # switch a control off without anyone noticing.
+        if tenant_policy.get("packs"):
+            return PolicyDecision(
+                DENY,
+                ["tenant policy enables policy packs "
+                 f"{sorted(map(str, tenant_policy['packs']))}, which need the OPA engine"],
+                policy_refs=["platform.guardrail.pack_missing"],
+                policy_version_hash=self.version_hash(),
+            )
+
         # --- Platform guardrail 1: cross-tenant reach is always denied ---
         args = ctx.get("args") or {}
         if isinstance(args, dict):

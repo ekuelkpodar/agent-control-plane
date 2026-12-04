@@ -22,7 +22,7 @@ this project. Framework references are indicative.
 | Secret handling | SOC 2 CC6.1; ISO A.8.24 | Secrets brokered from Vault per call, never returned to agents | `tests/unit/test_services.py` |
 | Secure configuration | CIS; ISO A.8.9 | Production profile refuses insecure settings | `/admin/posture` |
 | Supply chain integrity | SLSA; SSDF PW.4; EO 14028 | Hash-pinned dependencies, SBOM, vulnerability and image scans, signed images with provenance | CI artifacts, cosign verification |
-| Provisioning and deprovisioning | SOC 2 CC6.2; ISO A.5.16, A.5.18 | SAML sign-on against pinned certificates; SCIM users and groups; deactivation revokes sessions at once; optional refusal of unprovisioned users | `Scim*`, `SsoLogin` events; `tests/security/test_sso_scim.py` |
+| Provisioning and deprovisioning | SOC 2 CC6.2; ISO A.5.16, A.5.18 | SAML sign-on against pinned certificates with single logout; SCIM users and groups; SPIFFE identities for workloads; deactivation revokes sessions at once; optional refusal of unprovisioned users | `Scim*`, `SsoLogin` events; `tests/security/test_sso_scim.py` |
 | Cryptographic key custody | ISO A.8.24; PCI DSS 3.6; FIPS 140-3 (module boundary is Vault/HSM) | Signing and data-key wrapping can stay in Vault Transit; P-256 option for approved-algorithm deployments | `tests/integration/test_vault_real.py`; `acp-admin fips-check` |
 | Trusted time on records | SEC 17a-4(f); eIDAS (timestamp evidence); 21 CFR 11.10(e) | RFC 3161 token on each checkpoint from a pinned authority, checked offline | `acp-audit-verify`; `tests/unit/test_timestamp.py` |
 | Policy change control | SOC 2 CC8.1; ISO A.8.32 | Tenant policy bundles are signed; a bundle can run in shadow and its decisions are compared before it enforces | `PolicyChanged`, `PolicyShadowDivergence` |
@@ -31,6 +31,11 @@ this project. Framework references are indicative.
 | Ongoing monitoring | SR 11-7; EU AI Act Art. 72; NIST AI RMF MEASURE | Behavioural drift (tool use, denial and failure rates) against a baseline, recorded on the ledger | `DriftDetected`; `GET /agents/{id}/drift` |
 | Data residency | GDPR Ch. V; sector localisation rules | A tenant pinned to a region is refused by deployments in another; models and HTTP tools carry regions | `tests/security/test_models_residency.py` |
 | Transmission security | SOC 2 CC6.7; ISO A.8.20; HIPAA §164.312(e); PCI DSS 4.2 | TLS and optional client-certificate verification on the listener; TLS/mTLS to OPA and Vault; production refuses to start without TLS or a declared terminator | `tests/security/test_mtls.py`; `/admin/posture` |
+| Regulation-specific rules | PCI DSS 3.4, 7.2; 45 CFR 164.308(b), 164.502; SOX 404; EU AI Act Art. 5, 14 | Rego packs enabled per tenant; an enabled pack that is missing denies | `opa test integrations/opa/policies`; `PolicyEvaluated` entries with `pack.*` refs |
+| Model validation evidence | SR 11-7; ISO/IEC 42001 A.6.2.4 | Approval refused until recorded evaluation results meet the thresholds for the risk tier | `ModelEvaluationRecorded`; `GET /models/{id}/gates` |
+| Third-party tool integrity | OWASP LLM03, LLM06; ISO A.5.19 | Remote MCP tools pinned to the reviewed definition; changed tools refused | `tests/security/test_tool_runtime.py` |
+| Resilience of controls | SOC 2 CC7.5, A1.2; DORA Art. 11 | Each dependency failing mid-request leads to denial, not an unrecorded action | `tests/security/test_fault_injection.py` |
+| Computerised system validation | 21 CFR 11.10(a); EU GMP Annex 11; GAMP 5 | Scripted IQ/OQ protocol with a signable record; PQ template | `scripts/validation_kit.py`; `docs/compliance/validation.md` |
 | Tool containment | ISO A.8.22, A.8.23; OWASP LLM06 | Deny-by-default egress per tool and per deployment, private-address refusal, no redirects; process sandbox with resource limits and no network | `tests/security/test_tool_runtime.py` |
 
 ## Operator responsibilities

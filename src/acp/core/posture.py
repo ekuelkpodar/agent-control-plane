@@ -27,8 +27,16 @@ def findings(settings: Settings, *, component: str = "api") -> list[str]:
     if s.bootstrap_key_enabled and (s.api_key == DEFAULT_DEV_API_KEY or len(s.api_key) < 24):
         out.append("bootstrap API key is the default or shorter than 24 characters; "
                    "set a strong ACP_API_KEY or ACP_BOOTSTRAP_KEY_ENABLED=false")
-    transit = (s.signer_backend or "local").lower() == "vault-transit"
-    if transit:
+    backend = (s.signer_backend or "local").lower()
+    transit = backend == "vault-transit"
+    if backend == "aws-kms":
+        if not s.aws_kms_region:
+            out.append("ACP_SIGNER_BACKEND=aws-kms but ACP_AWS_KMS_REGION is not set")
+        if not s.ledger_kms_key_id:
+            out.append("ACP_SIGNER_BACKEND=aws-kms but ACP_LEDGER_KMS_KEY_ID is not set")
+        if not s.delegation_kms_key_id:
+            out.append("ACP_SIGNER_BACKEND=aws-kms but ACP_DELEGATION_KMS_KEY_ID is not set")
+    elif transit:
         if not s.ledger_transit_key:
             out.append("ACP_SIGNER_BACKEND=vault-transit but ACP_LEDGER_TRANSIT_KEY is not set")
         if not s.delegation_transit_key:
@@ -38,7 +46,8 @@ def findings(settings: Settings, *, component: str = "api") -> list[str]:
             out.append("ACP_LEDGER_SIGNING_KEY_B64 is not set (audit signatures would be ephemeral)")
         if not s.delegation_signing_key_b64:
             out.append("ACP_DELEGATION_SIGNING_KEY_B64 is not set (delegation keys would be ephemeral)")
-    if not (s.data_encryption_key_b64 or s.data_encryption_transit_key):
+    if not (s.data_encryption_key_b64 or s.data_encryption_transit_key
+            or s.data_encryption_kms_key_id):
         out.append("ACP_DATA_ENCRYPTION_KEY_B64 is not set (audit evidence would be unreadable after restart)")
     if s.fips_mode:
         from acp.core.crypto import fips_enabled

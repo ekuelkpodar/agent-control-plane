@@ -13,12 +13,13 @@ from starlette.responses import JSONResponse
 
 from acp.core.tenant import tenant_ctx
 from acp.identity import Authenticator, AuthError, FailureThrottle
+from acp.identity.workload import SCOPE_KEY as CLIENT_CERT_SCOPE_KEY
 from acp.observability import correlation_ctx, new_correlation_id
 
 PUBLIC_PATHS = {"/health", "/api/v1/health", "/openapi.json", "/docs", "/redoc",
                 "/.well-known/jwks.json", "/sso/saml/metadata"}
 # Authenticated by a signed SAML assertion rather than a bearer credential.
-SSO_LOGIN_PATHS = {"/sso/saml/acs"}
+SSO_LOGIN_PATHS = {"/sso/saml/acs", "/sso/saml/login", "/sso/saml/slo"}
 
 
 class CorrelationMiddleware(BaseHTTPMiddleware):
@@ -85,8 +86,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 self._throttle.record(client)
             return response
         try:
-            ctx = self._auth.authenticate(request.headers.get("Authorization", ""),
-                                          request.headers.get("X-Tenant-ID", ""))
+            authorization = request.headers.get("Authorization", "")
+            peer = (request.scope.get("extensions") or {}).get(CLIENT_CERT_SCOPE_KEY)
+            if not authorization and peer and self._auth.workloads_enabled:
+                # No bearer credential: the verified client certificate is the credential.
+                ctx = self._auth.authenticate_workload(peer)
+            else:
+                ctx = self._auth.authenticate(authorization,
+                                              request.headers.get("X-Tenant-ID", ""))
         except AuthError as exc:
             if exc.status == 401:
                 self._throttle.record(client)
